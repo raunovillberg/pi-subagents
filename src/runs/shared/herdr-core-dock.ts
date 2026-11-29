@@ -95,16 +95,42 @@ function appReply(result: PlacementCommandResult): { ok: true; body: Record<stri
 	return { ok: false, error: (typeof body.error === "string" ? body.error : undefined) ?? (result.stderr || result.stdout).trim().slice(0, 500) ?? `exit ${result.status}` };
 }
 
+/**
+ * Whether `herdr-app do terminal.keep` accepts `focus: false` (keeps the user's space, tab, pane and zoom). Herdr app
+ * 0.1.18 does not; herdr-app#1444 proposes it. Probed once per process: an "unknown argument(s): ... focus" refusal means no.
+ */
+let keepFocusSupport: "unknown" | "yes" | "no" = "unknown";
+const UNKNOWN_FOCUS_ARGUMENT = /unknown argument\(s\):[^"]*\bfocus\b/i;
+
+/** True once the app has taken a `focus: false` keep: the focus never moved, so there is nothing to hand back. */
+export function herdrAppKeepsFocus(): boolean { return keepFocusSupport === "yes"; }
+/** Tests only: forget the probe result, so one scripted app does not speak for the next. */
+export function resetHerdrAppFocusProbe(): void { keepFocusSupport = "unknown"; }
+
 async function appDo(run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, command: string, payload: Record<string, unknown>): Promise<ReturnType<typeof appReply>> {
-	return appReply(await run("herdr-app", ["do", command, JSON.stringify(payload)], { env, timeout: 10_000 }));
+	const bin = env.HERDR_APP_BIN?.trim() || "herdr-app";
+	const exec = async (body: Record<string, unknown>) => {
+		const result = await run(bin, ["do", command, JSON.stringify(body)], { env, timeout: 10_000 });
+		if (result.error) {
+			const code = (result.error as NodeJS.ErrnoException).code;
+			return { ok: false as const, error: code === "ENOENT" ? `The Herdr app CLI '${bin}' was not found. Set HERDR_APP_BIN or install Herdr.` : `Could not run '${bin}': ${result.error.message}` };
+		}
+		return appReply(result);
+	};
+	if (command === "terminal.keep" && keepFocusSupport !== "no") {
+		const probed = await exec({ ...payload, focus: false });
+		if (probed.ok) { keepFocusSupport = "yes"; return probed; }
+		if (UNKNOWN_FOCUS_ARGUMENT.test(probed.error)) keepFocusSupport = "no";
+		else return probed;
+	}
+	return exec(payload);
 }
 
-/** Retries an app action while the app's view lags the core; resolves with the last reply. */
-async function appDoEventually(run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, sleep: NonNullable<DockDeps["sleep"]>, command: string, payload: Record<string, unknown>, retry: { attempts: number; intervalMs: number }): Promise<ReturnType<typeof appReply>> {
+async function appDoEventually(run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, sleep: NonNullable<DockDeps["sleep"]>, command: string, payload: Record<string, unknown>, retry: { attempts: number; intervalMs: number }, retryOn: (error: string) => boolean = () => true): Promise<ReturnType<typeof appReply>> {
 	let last: ReturnType<typeof appReply> = { ok: false, error: "" };
 	for (let attempt = 1; attempt <= retry.attempts; attempt++) {
 		last = await appDo(run, env, command, payload);
-		if (last.ok || attempt === retry.attempts) return last;
+		if (last.ok || attempt === retry.attempts || !retryOn(last.error)) return last;
 		await sleep(retry.intervalMs);
 	}
 	return last;
@@ -177,7 +203,6 @@ export function isStackDock(place: HerdrCoreDockPlace): place is "stack" {
 /** Best-effort: the Herdr app CLI is optional, so a missing binary or a refused action is reported, never thrown. */
 export async function dockHerdrCoreTerminal(terminalId: string, place: HerdrCoreDockPlace, deps: DockDeps = {}): Promise<{ ok: true } | { ok: false; error: string }> {
 	const env = deps.env ?? process.env;
-	const bin = env.HERDR_APP_BIN?.trim() || "herdr-app";
 	const attempts = deps.retry?.attempts ?? DOCK_RETRY.attempts;
 	const intervalMs = deps.retry?.intervalMs ?? DOCK_RETRY.intervalMs;
 	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -189,31 +214,21 @@ export async function dockHerdrCoreTerminal(terminalId: string, place: HerdrCore
 		dockQueue = outcome.then(() => undefined, () => undefined);
 		return outcome;
 	}
-	const { args } = dockCommand(place, terminalId);
-	// The app focuses a pane as soon as it gives the terminal one. "peek" is an explicit look at the child, so it keeps
-	// the focus; every other place hands the focus straight back to the pane the user was on, so keystrokes typed while
-	// a child lands stay in the orchestrator. The hand-back happens once the pane exists, which leaves a window of
-	// roughly 200 ms in which the child has the focus.
-	const restoreFocus = place !== "peek" ? appReply(await run("herdr-app", ["status"], { env, timeout: 10_000 })) : undefined;
-	const focused = restoreFocus?.ok ? (restoreFocus.body as AppStatus).focused_pane : undefined;
-	const retry = { attempts, intervalMs };
-	let last: { ok: false; error: string } = { ok: false, error: "" };
-	for (let attempt = 1; attempt <= attempts; attempt++) {
-		const result = await run(bin, args, { env, timeout: 10_000 });
-		if (result.error) {
-			return { ok: false, error: (result.error as NodeJS.ErrnoException).code === "ENOENT"
-				? `The Herdr app CLI '${bin}' was not found. Set HERDR_APP_BIN or install Herdr.`
-				: `Could not run '${bin}': ${result.error.message}` };
-		}
-		if (result.status === 0 && !/"error"/.test(result.stdout)) {
-			// Wait for the pane to exist before restoring, or the app applies the new pane's focus after our restore.
-			if (focused) await appDoEventually(run, env, sleep, "pane.focus", { terminal: terminalId }, retry);
-			if (focused) await appDo(run, env, "pane.focus", { pane: focused });
-			return { ok: true };
-		}
-		last = { ok: false, error: (result.stderr || result.stdout).trim().slice(0, 500) || `herdr-app exited with code ${result.status}.` };
-		if (!/no running terminal/iu.test(last.error) || attempt === attempts) return last;
-		await sleep(intervalMs);
+	// The app focuses a pane as soon as it gives the terminal one. A `focus: false` keep (herdr-app#1444) avoids that
+	// entirely; on an app without it, "peek" is an explicit look at the child and keeps the focus, while every other
+	// place hands the focus straight back to the pane the user was on once the child's pane exists. That hand-back
+	// leaves roughly 200 ms in which the child has the focus.
+	const keep = place === "peek" ? "terminal.peek" : "terminal.keep";
+	const payload = place === "right" || place === "down" ? { terminal: terminalId, place } : { terminal: terminalId };
+	const handBack = place !== "peek" && keepFocusSupport !== "yes";
+	const status = handBack ? appReply(await run("herdr-app", ["status"], { env, timeout: 10_000 })) : undefined;
+	const focused = status?.ok ? (status.body as AppStatus).focused_pane : undefined;
+	const placed = await appDoEventually(run, env, sleep, keep, payload, { attempts, intervalMs }, (error) => /no running terminal/iu.test(error));
+	if (!placed.ok) return placed;
+	if (focused && !herdrAppKeepsFocus()) {
+		// Wait for the pane to exist before restoring, or the app applies the new pane's focus after our restore.
+		await appDoEventually(run, env, sleep, "pane.focus", { terminal: terminalId }, { attempts, intervalMs });
+		await appDo(run, env, "pane.focus", { pane: focused });
 	}
-	return last;
+	return { ok: true };
 }
