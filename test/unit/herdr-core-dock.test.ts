@@ -101,12 +101,13 @@ describe("Herdr Core dock command", () => {
 	});
 });
 
-function connection(calls: Array<{ method: string; params: Record<string, unknown> }>): HerdrCoreConnection {
+function connection(calls: Array<{ method: string; params: Record<string, unknown> }>, getOverride: Record<string, unknown> = {}): HerdrCoreConnection {
 	const terminal = { address: "t2", parent: "t1", state: "live", labels: { "pi-subagents.run": "run", "pi-subagents.agent": "pi-run" } };
 	return {
 		parentTerminal: "t1",
 		client: {
-			async call(method, params = {}) { calls.push({ method, params }); if (method === "terminal.run" || method === "terminal.get" || method === "terminal.kill") return terminal as never; return {} as never; },
+			async call(method, params = {}) { calls.push({ method, params }); if (method === "terminal.run" || method === "terminal.kill") return terminal as never;
+			if (method === "terminal.get") return { ...terminal, ...getOverride } as never; return {} as never; },
 			async subscribe() { return () => {}; },
 			async subscribeParams(_params, _listener, _lost, accepts) { assert.equal(accepts?.({ terminals: [terminal] }), true); return () => {}; },
 		},
@@ -116,13 +117,13 @@ function connection(calls: Array<{ method: string; params: Record<string, unknow
 }
 
 describe("Herdr Core placed-run owner docking", { skip: process.platform === "win32" }, () => {
-	function ownerWith(calls: Array<{ method: string; params: Record<string, unknown> }>, settings: { dock: string }, dockRun: (bin: string, args: string[]) => Promise<PlacementCommandResult>) {
+	function ownerWith(calls: Array<{ method: string; params: Record<string, unknown> }>, settings: { dock: string }, dockRun: (bin: string, args: string[]) => Promise<PlacementCommandResult>, getOverride: Record<string, unknown> = {}) {
 		const Owner = HerdrCorePlacedRunOwner as unknown as new (machine: HerdrCoreLocalMachineReference, runId: string, runtimeDir: string, connection: HerdrCoreConnection, access: unknown, settings: { dock: string }, dockDeps: { run: typeof dockRun; env: NodeJS.ProcessEnv }) => HerdrCorePlacedRunOwner;
 		const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-core-dock-owner-"));
-		return new Owner(machine, "run", runtimeDir, connection(calls), { shellCommand() { return "remove"; }, run() { return { status: 0, stdout: "", stderr: "" }; } }, settings, { run: dockRun, env: {} });
+		return new Owner(machine, "run", runtimeDir, connection(calls, getOverride), { shellCommand() { return "remove"; }, run() { return { status: 0, stdout: "", stderr: "" }; } }, settings, { run: dockRun, env: {} });
 	}
 
-	it("docks the new terminal after launch and keeps it with its idle Pi when the run finishes", async () => {
+	it("docks the new terminal after launch and still ends it, pane included, when the run finishes", async () => {
 		const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
 		const docked: string[] = [];
 		const owner = ownerWith(calls, { dock: "right" }, async (_bin, args) => { docked.push(args.join(" ")); return { status: 0, stdout: "{\"pending\":true}", stderr: "" }; });
@@ -132,18 +133,18 @@ describe("Herdr Core placed-run owner docking", { skip: process.platform === "wi
 			assert.equal(owner.dockFailure, undefined);
 			assert.deepEqual(docked, [`do terminal.keep ${JSON.stringify({ terminal: "t2", place: "right" })}`]);
 			await owner.cleanup(false);
-			assert.ok(!calls.some((call) => call.method === "terminal.kill"), "a docked finished child keeps its terminal");
+			const kill = calls.find((call) => call.method === "terminal.kill");
+			assert.deepEqual(kill?.params, { terminal: "t2" }, "a finished docked child's Pi is quit and its pane closed");
 		} finally { await owner.cleanup(true); }
 	});
 
-	it("still closes a docked terminal when the run is aborted or the launch fails", async () => {
+	it("refuses to close a docked pane whose terminal no longer belongs to the run", async () => {
 		const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-		const owner = ownerWith(calls, { dock: "tab" }, async () => ({ status: 0, stdout: "{}", stderr: "" }));
-		try {
-			await owner.launch({ kind: "pi", name: "pi-run", args: [] }, () => owner.subscribe(() => {}, () => {}));
-			await owner.cleanup(true);
-			assert.ok(calls.some((call) => call.method === "terminal.kill"), "an aborted docked child is closed");
-		} finally { await owner.cleanup(false); }
+		const owner = ownerWith(calls, { dock: "tab" }, async () => ({ status: 0, stdout: "{}", stderr: "" }), { labels: { "pi-subagents.run": "someone-elses", "pi-subagents.agent": "pi-run" } });
+		await owner.launch({ kind: "pi", name: "pi-run", args: [] }, () => owner.subscribe(() => {}, () => {}));
+		await assert.rejects(owner.cleanup(), /ownership changed/);
+		assert.ok(calls.some((call) => call.method === "terminal.get"), "the terminal is re-read before anything is closed");
+		assert.ok(!calls.some((call) => call.method === "terminal.kill"), "a pane that is not ours is left alone");
 	});
 
 	it("keeps ending an undocked or unsuccessfully docked child with the run", async () => {

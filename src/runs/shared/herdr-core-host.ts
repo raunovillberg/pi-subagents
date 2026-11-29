@@ -131,10 +131,11 @@ export class HerdrCorePlacedRunOwner extends PlacedRunOwner<HerdrCoreConnection,
 		return launched;
 	}
 	/**
-	 * A docked terminal is a pane the user can close, so like Herdr and Rex a finished child keeps it with its idle Pi,
-	 * while an aborted or failed launch still closes it. Without a pane there is nothing to close, so the Pi is ended with the run as before.
+	 * A Herdr Core child always ends with its run, finished or not, docked or not: its Pi is quit and its pane closed.
+	 * The close goes through `closeOwnedPane`, which re-reads the terminal and refuses unless it is still labelled
+	 * as this run's child of this Pi's terminal, so a pane the user took over is never closed by mistake.
 	 */
-	override cleanup(closeStartedPane = true): Promise<void> { return super.cleanup(closeStartedPane || !this.#docked); }
+	override cleanup(): Promise<void> { return super.cleanup(true); }
 	static async create(machine: HerdrCoreLocalMachineReference, runId: string, settings?: HerdrCoreSettings): Promise<HerdrCorePlacedRunOwner> {
 		const access = localMachineAccess({ env: { ...process.env, TMPDIR: "/tmp" } });
 		const runtimeDir = await createPlacedRuntimeDir(access, hashedRuntimeDirName(runId));
