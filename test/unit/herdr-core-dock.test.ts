@@ -163,3 +163,90 @@ describe("Herdr Core placed-run owner docking", { skip: process.platform === "wi
 		}
 	});
 });
+
+/** A scripted Herdr app: records every call; `status` reports the focused pane; pane.focus of a terminal that is not yet "ready" is refused once. */
+function fakeApp(options: { focusedPane?: string; notReady?: Set<string> } = {}) {
+	const calls: string[] = [];
+	const ready = new Set(options.notReady ?? []);
+	const gone = new Set<string>();
+	const run = async (bin: string, args: string[]): Promise<PlacementCommandResult> => {
+		const call = args.join(" ");
+		calls.push(call);
+		const ok = (body: Record<string, unknown>) => ({ status: 0, stdout: JSON.stringify(body), stderr: "" });
+		if (bin !== "herdr-app") return { status: null, stdout: "", stderr: "", error: Object.assign(new Error(`unexpected ${bin}`), { code: "ENOENT" }) };
+		if (args[0] === "status") return ok({ focused_pane: options.focusedPane ?? "p-user", tab: "tb1" });
+		if (args[0] !== "do") throw new Error(`unexpected herdr-app ${call}`);
+		const payload = JSON.parse(args[2]!) as { terminal?: string; pane?: string; place?: string };
+		if (args[1] === "pane.focus") {
+			const target = payload.terminal ?? payload.pane!;
+			if (payload.terminal && (ready.has(target) || gone.has(target))) { ready.delete(target); return { status: 0, stdout: JSON.stringify({ error: "no such pane" }), stderr: "" }; }
+			return ok({ ok: true, pane: `pane-of-${target}` });
+		}
+		if (args[1] === "terminal.keep") return ok({ pending: true, terminal: payload.terminal, pane: `pane-of-${payload.terminal}` });
+		throw new Error(`unexpected command ${call}`);
+	};
+	return { calls, gone, deps: { run, env: {}, sleep: async () => {}, retry: { attempts: 3, intervalMs: 1 }, anchor: { terminal: "t14" } } };
+}
+
+describe("Herdr Core stack dock", () => {
+	it("puts the first child right of the orchestrator and restores the user's focus", async () => {
+		const app = fakeApp({ focusedPane: "p-user" });
+		assert.deepEqual(await dockHerdrCoreTerminal("t20", "stack", app.deps), { ok: true });
+		assert.deepEqual(app.calls, [
+			"status",
+			"do pane.focus {\"terminal\":\"t14\"}",
+			"do terminal.keep {\"terminal\":\"t20\",\"place\":\"right\"}",
+			"do pane.focus {\"terminal\":\"t20\"}",
+			"do pane.focus {\"pane\":\"p-user\"}",
+		]);
+	});
+
+	it("puts the next child below the previous sibling", async () => {
+		const app = fakeApp({ focusedPane: "p-user" });
+		assert.deepEqual(await dockHerdrCoreTerminal("t21", "stack", app.deps), { ok: true });
+		assert.deepEqual(app.calls, [
+			"status",
+			"do pane.focus {\"terminal\":\"t14\"}",
+			"do pane.focus {\"terminal\":\"t20\"}",
+			"do terminal.keep {\"terminal\":\"t21\",\"place\":\"down\"}",
+			"do pane.focus {\"terminal\":\"t21\"}",
+			"do pane.focus {\"pane\":\"p-user\"}",
+		]);
+	});
+
+	it("retries a pane the app has not drawn yet instead of failing the stack", async () => {
+		const app = fakeApp({ focusedPane: "p-user", notReady: new Set(["t22"]) });
+		assert.deepEqual(await dockHerdrCoreTerminal("t22", "stack", app.deps), { ok: true });
+		assert.equal(app.calls.filter((c) => c === "do pane.focus {\"terminal\":\"t22\"}").length, 2, "the new pane is focused again after the app's view lagged");
+		assert.ok(app.calls.includes("do terminal.keep {\"terminal\":\"t22\",\"place\":\"down\"}"));
+	});
+
+	it("starts a new column at the orchestrator when the previous sibling is gone", async () => {
+		const app2 = fakeApp({ focusedPane: "p-user" });
+		app2.gone.add("t22");
+		assert.deepEqual(await dockHerdrCoreTerminal("t23", "stack", app2.deps), { ok: true });
+		const focusPrevious = app2.calls.filter((c) => c === "do pane.focus {\"terminal\":\"t22\"}").length;
+		assert.equal(focusPrevious, 3, "the missing sibling is retried before giving up");
+		assert.ok(app2.calls.includes("do terminal.keep {\"terminal\":\"t23\",\"place\":\"right\"}"), "falls back to a new column");
+		assert.equal(app2.calls.at(-1), "do pane.focus {\"pane\":\"p-user\"}");
+	});
+
+	it("serializes concurrent stack docks so their focus sequences never interleave", async () => {
+		const app = fakeApp({ focusedPane: "p-user" });
+		await Promise.all([dockHerdrCoreTerminal("t24", "stack", app.deps), dockHerdrCoreTerminal("t25", "stack", app.deps)]);
+		const statuses = app.calls.flatMap((c, i) => (c === "status" ? [i] : []));
+		const restores = app.calls.flatMap((c, i) => (c === "do pane.focus {\"pane\":\"p-user\"}" ? [i] : []));
+		assert.equal(statuses.length, 2);
+		assert.equal(restores.length, 2);
+		assert.ok(restores[0]! < statuses[1]!, "the second sequence starts only after the first restored focus");
+		assert.ok(app.calls.includes("do terminal.keep {\"terminal\":\"t25\",\"place\":\"down\"}"), "the second child stacks below the first");
+	});
+
+	it("refuses without an orchestrator terminal to anchor to", async () => {
+		const app = fakeApp();
+		const outcome = await dockHerdrCoreTerminal("t26", "stack", { ...app.deps, anchor: undefined });
+		assert.equal(outcome.ok, false);
+		if (!outcome.ok) assert.match(outcome.error, /needs the orchestrator terminal/);
+		assert.deepEqual(app.calls, []);
+	});
+});

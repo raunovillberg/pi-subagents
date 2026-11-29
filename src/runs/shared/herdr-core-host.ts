@@ -124,7 +124,7 @@ export class HerdrCorePlacedRunOwner extends PlacedRunOwner<HerdrCoreConnection,
 	override async launch(request: PlacementLaunchRequest, onPane: (owned: PlacementOwnedPane) => Promise<void>, options: PlacementStartOptions = {}): Promise<{ owned: PlacementOwnedPane; terminalId: string; argv: string[] }> {
 		const launched = await super.launch(request, onPane, options);
 		if (this.#settings.dock !== "off" && this.terminalId) {
-			const docked = await dockHerdrCoreTerminal(this.terminalId, this.#settings.dock, this.#dockDeps);
+			const docked = await dockHerdrCoreTerminal(this.terminalId, this.#settings.dock, { ...this.#dockDeps, anchor: { terminal: this.machine.parentTerminal } });
 			this.#docked = docked.ok;
 			if (!docked.ok) this.dockFailure = docked.error;
 		}
