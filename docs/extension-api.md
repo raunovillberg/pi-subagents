@@ -575,9 +575,9 @@ An `InspectorPlugin` supplies:
 - `owns(context)`: synchronously check whether the provider owns an inspector binding for this target.
 - Optional `status(context)` and `close(context)`: inspect or close that binding, returning the same result type. Closing an inspector must not stop the subagent.
 
-The existing dispatcher tries Herdr, then Ghostty, then tmux, then external providers in
+The existing dispatcher tries Herdr, Herdr Core, Ghostty, tmux, then external providers in
 registration order. Names are case-sensitive; duplicate names and the built-in
-names `herdr`, `ghostty`, and `tmux` are rejected. A selected provider's failure is not
+names `herdr`, `herdr-core`, `ghostty`, and `tmux` are rejected. A selected provider's failure is not
 retried through another provider. Status/close use the first provider whose
 `owns` returns true; unavailable lifecycle methods remain explicit errors.
 Providers own their pane bindings and must verify ownership before closing one.
@@ -598,6 +598,10 @@ run resolution, child-safe restrictions, authority policy, or supervisor routing
 ### Herdr inspector plugin
 
 The bundled Herdr inspector plugin supports Herdr 0.7.5+. It opens a raw dashboard pane, not the child session and not a literal attach. It reads lifecycle, status, output, and mission artifacts; steer and stop continue through pi-subagents' existing control inbox. Use `focus` only with `inspector.open`; Herdr 0.7.5 cannot focus an arbitrary existing raw pane id.
+
+### Herdr Core inspector plugin
+
+The Herdr app (0.1.x) is built on herdr-core (`hc`), a separate product line from the `herdr` CLI above: it sets `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` in every terminal it runs, never `HERDR_ENV`/`HERDR_PANE_ID`, and ships no `herdr` binary. The bundled `herdr-core` plugin is available when both variables are set (absolute socket) on a non-Windows host. `open` runs `hc run --bg` with the inspector's executable and argv as given, as a child of the terminal this Pi runs in, labelled `pi-subagents.inspector=<runId>` and `pi-subagents.run=<runId>`, with `--no-notify` so no note is typed into the Pi TUI. `status` and `close` read the binding, probe the terminal with `hc get`, and only kill a terminal that still carries this run's inspector label; a finished or missing terminal is reported as gone and a relabelled one as stale. `HC_BIN` overrides the `hc` path. `focus` is ignored because `hc` has no focus command. Pi's own OSC 7501 program-status reporting already covers working/done state in Herdr Core, so the pane-metadata bridge below does not run there.
 
 ### Ghostty inspector plugin
 

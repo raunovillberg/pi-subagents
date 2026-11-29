@@ -28,10 +28,11 @@ describe("external inspector registration", () => {
 		t.after(registerInspectorEventListener(otherOwner));
 		const plugin = provider();
 		const registration = registerInspector(consumer, plugin);
-		assert.deepEqual(getInspectorPlugins(owner).map((item) => item.name), ["herdr", "ghostty", "tmux", "test-host"]);
-		assert.equal(getInspectorPlugins(otherOwner).length, 3);
+		assert.deepEqual(getInspectorPlugins(owner).map((item) => item.name), ["herdr", "herdr-core", "ghostty", "tmux", "test-host"]);
+		assert.equal(getInspectorPlugins(otherOwner).length, 4);
 		assert.throws(() => registerInspector(consumer, plugin), /already registered/);
 		assert.throws(() => registerInspector(consumer, provider("herdr")), /already registered/);
+		assert.throws(() => registerInspector(consumer, provider("herdr-core")), /already registered/);
 		assert.throws(() => registerInspector(consumer, provider("ghostty")), /already registered/);
 		assert.throws(() => registerInspector(consumer, provider("tmux")), /already registered/);
 		registration.dispose();
@@ -55,7 +56,7 @@ describe("external inspector registration", () => {
 		const registration = registerInspector({ events }, provider());
 		const cleanupReplacement = registerInspectorEventListener(replacement);
 		cleanupClaimed();
-		assert.deepEqual(getInspectorPlugins(replacement).map((item) => item.name), ["herdr", "ghostty", "tmux", "test-host"]);
+		assert.deepEqual(getInspectorPlugins(replacement).map((item) => item.name), ["herdr", "herdr-core", "ghostty", "tmux", "test-host"]);
 		registration.dispose();
 		assert.equal(getInspectorPlugins(replacement).length, 3);
 		registerInspector({ events }, provider()).dispose();
