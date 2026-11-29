@@ -38,14 +38,14 @@ describe("external inspector registration", () => {
 		registration.dispose();
 		registerInspector(consumer, plugin);
 		registration.dispose();
-		assert.equal(getInspectorPlugins(owner).length, 4, "an old disposer must not remove a new registration");
+		assert.equal(getInspectorPlugins(owner).length, 5, "an old disposer must not remove a new registration");
 		shutdown();
-		assert.equal(getInspectorPlugins(owner).length, 3);
+		assert.equal(getInspectorPlugins(owner).length, 4);
 		assert.throws(() => registerInspector(consumer, plugin), /not installed, not ready/);
 		t.after(registerInspectorEventListener(owner));
 		registerInspector(consumer, plugin);
 		shutdown();
-		assert.equal(getInspectorPlugins(owner).length, 4, "old runtime cleanup must not clear a replacement");
+		assert.equal(getInspectorPlugins(owner).length, 5, "old runtime cleanup must not clear a replacement");
 	});
 
 	it("keeps a registration when a duplicate runtime on the same bus replaces the one that claimed it", () => {
@@ -58,7 +58,7 @@ describe("external inspector registration", () => {
 		cleanupClaimed();
 		assert.deepEqual(getInspectorPlugins(replacement).map((item) => item.name), ["herdr", "herdr-core", "ghostty", "tmux", "test-host"]);
 		registration.dispose();
-		assert.equal(getInspectorPlugins(replacement).length, 3);
+		assert.equal(getInspectorPlugins(replacement).length, 4);
 		registerInspector({ events }, provider()).dispose();
 		cleanupReplacement();
 	});
@@ -80,7 +80,7 @@ describe("external inspector registration", () => {
 			assert.equal(request.result?.ok, false);
 			if (request.result?.ok === false) assert.ok(request.result.error instanceof Error);
 		}
-		assert.equal(getInspectorPlugins(owner).length, 3);
+		assert.equal(getInspectorPlugins(owner).length, 4);
 	});
 
 	it("routes existing inspector actions and launch permissions to a registered provider without fallback on failure", async (t) => {

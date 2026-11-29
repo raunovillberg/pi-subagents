@@ -636,7 +636,7 @@ subagent({ action: "project.status", cwd: "/path/to/repo" })
 subagent({ action: "project.close", cwd: "/path/to/repo" })
 ```
 
-A project pane runs its own Pi session in the target directory, so subagents launched from that pane use that project's config, agents, skills, files, git state, and missions. The parent session keeps coordination authority, but it does not own or control the subagents inside the peer pane. Existing headless runs are not moved into the pane. Pane bindings live under `<projectRoot>/.pi/subagents/project-panes/herdr.json` and are only a local pointer to the Herdr pane.
+A project pane runs its own Pi session in the target directory, so subagents launched from that pane use that project's config, agents, skills, files, git state, and missions. The parent session keeps coordination authority, but it does not own or control the subagents inside the peer pane. Existing headless runs are not moved into the pane. Pane bindings live under `<projectRoot>/.pi/subagents/project-panes/herdr.json` and are only a local pointer to the Herdr pane; the binding records which host (`herdr` or `herdr-core`) holds it.
 
 Other Pi extensions should use the versioned public TypeScript surface instead of invoking the model-facing tool or importing inspector internals:
 
@@ -660,6 +660,10 @@ The API returns discriminated structured results with canonical project root, bi
 - Close fails closed unless the saved pane id is still verified for that project and Herdr explicitly reports `agent_status: "idle"`. `requireIdle` is retained for callers that already pass it, but it cannot weaken that rule.
 - Focus uses the saved pane id, asks Herdr for its `tab_id` or `workspace_id`, and then calls the matching Herdr focus command.
 - The API reports `trust: "human-verification-required"`. It never bypasses or claims to attest Pi's project-trust prompt.
+
+### Herdr Core project panes
+
+Inside Herdr Core or the Herdr app built on it (`HC_TERMINAL_ID` and an absolute `HC_TERMINAL_SOCKET`), the same actions and API run on `hc` instead of the `herdr` CLI; the host is chosen from the environment unless `createProjectPaneManager({ host })` names one. `project.open` runs `hc run --bg --name pi-sub-project-<dir> --cwd <projectRoot> --label pi-subagents.project=<projectRoot> --outlive-parent --no-notify -- <pi> [message]`: the pane is a terminal that outlives the Pi that opened it, and no note is typed into the parent Pi TUI. `status` reads `hc get`; Pi's `done` and `idle` program states both count as idle for `close`, and anything else is `PANE_NOT_IDLE`. If the name is already taken by a live terminal that still carries the project label (a binding was lost), that terminal is adopted instead of opening a second one; a taken name without the label is an error. `focus` reports `PANE_FOCUS_UNSUPPORTED` because `hc` has no focus command. `HC_BIN` overrides the `hc` path.
 
 ## Host session lifetime and completion wakes
 

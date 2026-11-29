@@ -8,6 +8,10 @@ import type { Details, HerdrProjectPaneSnapshot, SubagentState } from "../../sha
 import { createHerdrClient, detectHerdr, type HerdrClient, type HerdrErrorCode } from "./client.ts";
 import { focusHerdrPane, herdrPaneFocusTarget, herdrPaneRecord } from "./focus.ts";
 import { formatShellCommand, shellFlavorFor } from "../shell-command.ts";
+import { herdrCoreEnv } from "../herdr-core/client.ts";
+import { createHerdrCoreProjectPaneHost } from "../herdr-core/project-pane-host.ts";
+
+export { createHerdrCoreProjectPaneHost } from "../herdr-core/project-pane-host.ts";
 
 export const HERDR_PROJECT_PANE_ACTIONS = ["project.open", "project.status", "project.close"] as const;
 export type HerdrProjectPaneAction = typeof HERDR_PROJECT_PANE_ACTIONS[number];
@@ -19,6 +23,8 @@ export const PROJECT_PANE_TRUST_STATUS = "human-verification-required" as const;
 export interface HerdrProjectPaneBinding {
 	schemaVersion: 1;
 	kind: "herdr-project-pane";
+	/** Which Herdr product line holds the pane; omitted by bindings written before herdr-core support. */
+	host?: "herdr" | "herdr-core";
 	projectRoot: string;
 	paneId: string;
 	openedAt: string;
@@ -120,8 +126,23 @@ export interface CloseProjectPaneOptions {
 
 export type ProjectPaneCommandClient = Pick<HerdrClient, "run">;
 
+/** The terminal product that holds project panes. The manager owns binding, ownership and idle-close policy; a host only talks to its CLI. */
+export interface ProjectPaneHost {
+	readonly name: "herdr" | "herdr-core";
+	/** Returns the host version text. */
+	detect(signal?: AbortSignal): Promise<ProjectPaneResult<string>>;
+	inspect(paneId: string, signal?: AbortSignal): Promise<ProjectPaneResult<ProjectPaneRuntime>>;
+	/** Starts the command in a new pane for the project; a terminal that already carries the project's label may be adopted instead. */
+	open(input: { projectRoot: string; command: { command: string; args: string[] }; focus: boolean; signal?: AbortSignal }): Promise<ProjectPaneResult<{ paneId: string; focused: boolean; command: string }>>;
+	/** Closes the pane; a pane that is already gone is a success. */
+	close(paneId: string, signal?: AbortSignal): Promise<ProjectPaneResult<void>>;
+	focus(paneId: string, signal?: AbortSignal): Promise<ProjectPaneResult<{ paneId: string; tabId?: string; workspaceId?: string }>>;
+}
+
 export interface ProjectPaneManagerOptions {
 	client?: ProjectPaneCommandClient;
+	host?: ProjectPaneHost;
+	env?: NodeJS.ProcessEnv;
 	now?: () => Date;
 }
 
@@ -232,6 +253,7 @@ function parseBinding(value: unknown, strict = false): HerdrProjectPaneBinding |
 		for (const field of ["lastFocusedAt", "herdrVersion", "startupMessage"] as const) {
 			if (input[field] !== undefined && typeof input[field] !== "string") return undefined;
 		}
+		if (input.host !== undefined && input.host !== "herdr" && input.host !== "herdr-core") return undefined;
 	}
 	return input as HerdrProjectPaneBinding;
 }
@@ -406,10 +428,52 @@ async function inspectPane(client: HerdrClient, paneId: string, signal?: AbortSi
 	return { ok: true, data: runtime };
 }
 
-function projectPaneCommand(message: string | undefined): string {
-	const args = message?.trim() ? [message.trim()] : [];
-	const command = getPiSpawnCommand(args);
+function projectPaneCommand(message: string | undefined): { command: string; args: string[] } {
+	return getPiSpawnCommand(message?.trim() ? [message.trim()] : []);
+}
+
+function displayCommand(command: { command: string; args: string[] }): string {
 	return formatShellCommand(command.command, command.args, process.platform, shellFlavorFor(process.platform, process.env.SHELL));
+}
+
+/** The legacy `herdr` CLI host (Herdr 0.7.5+ panes). */
+function createHerdrProjectPaneHost(client: HerdrClient): ProjectPaneHost {
+	return {
+		name: "herdr",
+		async detect(signal) {
+			const detected = await detectHerdr(client, signal);
+			return detected.ok ? { ok: true, data: detected.data.versionText } : projectPaneError(detected.error.code, detected.error.message, { details: detected.error.details });
+		},
+		inspect: (paneId, signal) => inspectPane(client, paneId, signal),
+		async open(input) {
+			const splitArgs = ["pane", "split", "--current", "--direction", "right", "--cwd", input.projectRoot];
+			const split = await client.run([...splitArgs, input.focus ? "--focus" : "--no-focus"], { timeoutMs: 15_000, signal: input.signal });
+			if (!split.ok) return projectPaneError(split.error.code, split.error.message, { details: split.error.details });
+			const paneId = herdrPaneFocusTarget(split.data).paneId;
+			if (!paneId) return projectPaneError("INVALID_PANE_RESPONSE", "Herdr pane split returned no pane id.", { details: split.data });
+			const command = displayCommand(input.command);
+			const started = await client.run(["pane", "run", paneId, command], { timeoutMs: 15_000, signal: input.signal });
+			if (!started.ok) {
+				await client.run(["pane", "close", paneId], { timeoutMs: 5_000 });
+				return projectPaneError(started.error.code, started.error.message, { details: started.error.details });
+			}
+			return { ok: true, data: { paneId, focused: input.focus, command } };
+		},
+		async close(paneId, signal) {
+			const closed = await client.run(["pane", "close", paneId], { timeoutMs: 10_000, signal });
+			if (closed.ok || closed.error.code === "NOT_FOUND" || closed.error.code === "PANE_GONE") return { ok: true, data: undefined };
+			return projectPaneError(closed.error.code, closed.error.message, { details: closed.error.details });
+		},
+		async focus(paneId, signal) {
+			const focused = await focusHerdrPane(client, paneId, signal);
+			return focused.ok ? { ok: true, data: focused.data } : projectPaneError(focused.error.code, focused.error.message, { details: focused.error.details });
+		},
+	};
+}
+
+/** Herdr Core (the Herdr app) when its terminal env is present; the legacy `herdr` CLI otherwise. */
+export function resolveProjectPaneHost(env: NodeJS.ProcessEnv): ProjectPaneHost {
+	return herdrCoreEnv(env) ? createHerdrCoreProjectPaneHost() : createHerdrProjectPaneHost(createHerdrClient());
 }
 
 function canonicalRuntimePath(value: string | undefined): string | undefined {
@@ -477,7 +541,7 @@ function removeProjectPaneBinding(projectRoot: string): ProjectPaneResult<void> 
 }
 
 function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOptions = {}): ProjectPaneManager {
-	const client = options.client ?? createHerdrClient();
+	const host = options.host ?? (options.client ? createHerdrProjectPaneHost(options.client as HerdrClient) : resolveProjectPaneHost(options.env ?? process.env));
 	return {
 		async status(input) {
 			const root = resolveProjectRoot(input.cwd);
@@ -487,7 +551,7 @@ function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOpt
 			if (!bindingResult.ok) return bindingResult;
 			const existing = bindingResult.data;
 			if (!existing) return { ok: true, data: { ...common(projectRoot), state: "absent", ownership: "unknown", safeToClose: true } };
-			const live = await inspectPane(client, existing.paneId, input.signal);
+			const live = await host.inspect(existing.paneId, input.signal);
 			if (!live.ok) {
 				if (live.error.code === "INVALID_PANE_RESPONSE" && options.legacyToolCompatibility) {
 					const runtime: ProjectPaneRuntime = { paneId: existing.paneId, agentStatus: "unknown" };
@@ -510,7 +574,7 @@ function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOpt
 
 		async focus(input) {
 			const status = await this.status(input);
-			if (!status.ok) return projectPaneError(status.error.code, status.error.message, status.error);
+			if (!status.ok) return projectPaneError<FocusProjectPaneData>(status.error.code, status.error.message, status.error);
 			if (status.data.state !== "open" || !status.data.binding || !status.data.runtime) {
 				return projectPaneError("PANE_GONE", `No open Herdr project pane binding exists for '${status.data.projectRoot}'.`, {
 					projectRoot: status.data.projectRoot, bindingPath: status.data.bindingPath,
@@ -521,7 +585,7 @@ function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOpt
 					projectRoot: status.data.projectRoot, bindingPath: status.data.bindingPath, details: status.data.runtime,
 				});
 			}
-			const focused = await focusHerdrPane(client, status.data.binding.paneId, input.signal);
+			const focused = await host.focus(status.data.binding.paneId, input.signal);
 			if (!focused.ok) return projectPaneError(focused.error.code, focused.error.message, {
 				projectRoot: status.data.projectRoot, bindingPath: status.data.bindingPath, details: focused.error.details,
 			});
@@ -547,13 +611,13 @@ function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOpt
 			const root = resolveProjectRoot(input.cwd);
 			if (!root.ok) return root;
 			const projectRoot = root.data;
-			const detected = await detectHerdr(client, input.signal);
+			const detected = await host.detect(input.signal);
 			if (!detected.ok) return projectPaneError(detected.error.code, detected.error.message, { projectRoot, details: detected.error.details });
 			const bindingResult = bindingForManager(projectRoot, options.legacyToolCompatibility);
 			if (!bindingResult.ok) return bindingResult;
 			const existing = bindingResult.data;
 			if (existing) {
-				const live = await inspectPane(client, existing.paneId, input.signal);
+				const live = await host.inspect(existing.paneId, input.signal);
 				if (live.ok) {
 					const ownership = projectPaneOwnership(live.data, existing, projectRoot);
 					if (!options.legacyToolCompatibility && ownership !== "verified") {
@@ -574,29 +638,21 @@ function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOpt
 					return { ok: false, error: { ...live.error, projectRoot, bindingPath: projectPaneBindingPath(projectRoot) } };
 				}
 			}
-			const splitArgs = ["pane", "split", "--current", "--direction", "right", "--cwd", projectRoot];
-			splitArgs.push(input.focus === true ? "--focus" : "--no-focus");
-			const split = await client.run(splitArgs, { timeoutMs: 15_000, signal: input.signal });
-			if (!split.ok) return projectPaneError(split.error.code, split.error.message, { projectRoot, details: split.error.details });
-			const paneId = herdrPaneFocusTarget(split.data).paneId;
-			if (!paneId) return projectPaneError(options.legacyToolCompatibility ? "PANE_GONE" : "INVALID_PANE_RESPONSE", "Herdr pane split returned no pane id.", { projectRoot, details: split.data });
 			const startupMessage = input.message?.trim();
-			const command = projectPaneCommand(startupMessage);
-			const started = await client.run(["pane", "run", paneId, command], { timeoutMs: 15_000, signal: input.signal });
-			if (!started.ok) {
-				await client.run(["pane", "close", paneId], { timeoutMs: 5_000 });
-				return projectPaneError(started.error.code, started.error.message, { projectRoot, details: started.error.details });
-			}
+			const opened = await host.open({ projectRoot, command: projectPaneCommand(startupMessage), focus: input.focus === true, signal: input.signal });
+			if (!opened.ok) return projectPaneError(opened.error.code, opened.error.message, { projectRoot, details: opened.error.details });
+			const paneId = opened.data.paneId;
 			const now = (options.now?.() ?? new Date()).toISOString();
 			const binding: HerdrProjectPaneBinding = {
 				schemaVersion: 1,
 				kind: "herdr-project-pane",
+				host: host.name,
 				projectRoot,
 				paneId,
 				openedAt: now,
-				...(input.focus === true ? { lastFocusedAt: now } : {}),
-				herdrVersion: detected.data.versionText,
-				command,
+				...(opened.data.focused ? { lastFocusedAt: now } : {}),
+				herdrVersion: detected.data,
+				command: opened.data.command,
 				...(startupMessage ? { startupMessage } : {}),
 			};
 			const bindingPath = projectPaneBindingPath(projectRoot);
@@ -605,10 +661,8 @@ function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOpt
 			} catch (cause) {
 				let cleanup: { paneClosed: true } | { paneClosed: false; error: unknown };
 				try {
-					const closed = await client.run(["pane", "close", paneId], { timeoutMs: 5_000 });
-					cleanup = closed.ok
-						? { paneClosed: true }
-						: { paneClosed: false, error: closed.error };
+					await host.close(paneId);
+					cleanup = { paneClosed: true };
 				} catch (cleanupCause) {
 					cleanup = { paneClosed: false, error: fileSystemErrorDetails(cleanupCause) };
 				}
@@ -630,7 +684,7 @@ function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOpt
 			if (!bindingResult.ok) return bindingResult;
 			const existing = bindingResult.data;
 			if (!existing) return { ok: true, data: { ...common(projectRoot), disposition: "absent" } };
-			const live = await inspectPane(client, existing.paneId, input.signal);
+			const live = await host.inspect(existing.paneId, input.signal);
 			if (!live.ok) {
 				if (live.error.code === "NOT_FOUND" || live.error.code === "PANE_GONE") {
 					const removed = removeProjectPaneBinding(projectRoot);
@@ -651,11 +705,12 @@ function createProjectPaneManagerInternal(options: InternalProjectPaneManagerOpt
 					projectRoot, bindingPath: projectPaneBindingPath(projectRoot), details: runtime,
 				});
 			}
-			const closed = await client.run(["pane", "close", existing.paneId], { timeoutMs: 10_000, signal: input.signal });
-			if (!closed.ok && closed.error.code !== "NOT_FOUND" && closed.error.code !== "PANE_GONE") {
+			const closed = await host.close(existing.paneId, input.signal);
+			if (!closed.ok) {
 				return projectPaneError(closed.error.code, closed.error.message, { projectRoot, bindingPath: projectPaneBindingPath(projectRoot), details: closed.error.details });
 			}
-			const disposition: CloseProjectPaneData["disposition"] = closed.ok ? "closed" : "stale-binding-removed";
+			// A host reports a pane that vanished during close as success; the pane id is kept for the record.
+			const disposition: CloseProjectPaneData["disposition"] = "closed";
 			const removed = removeProjectPaneBinding(projectRoot);
 			if (!removed.ok) return removed;
 			return { ok: true, data: { ...common(projectRoot), disposition, binding: existing, ...(runtime ? { runtime } : {}) } };

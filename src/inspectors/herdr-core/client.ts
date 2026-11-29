@@ -135,8 +135,12 @@ export function herdrCoreEnv(env: NodeJS.ProcessEnv): { terminalId: string; sock
 
 export interface HerdrCoreTerminal {
 	address?: unknown;
+	name?: unknown;
 	parent?: unknown;
 	state?: unknown;
-	status?: { state?: unknown } | null;
+	status?: { app?: unknown; state?: unknown } | null;
+	cwd?: unknown;
+	title?: unknown;
+	foreground?: { cwd?: unknown } | null;
 	labels?: Record<string, unknown>;
 }
