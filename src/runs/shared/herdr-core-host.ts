@@ -3,8 +3,9 @@ import { SocketRpcClient, type HerdrRpcClient } from "./herdr-connection.ts";
 import type { HerdrRunIdentity } from "./herdr-placed-run.ts";
 import { localMachineAccess } from "./local-machine-access.ts";
 import { getPiSpawnCommand } from "./pi-spawn.ts";
+import { dockHerdrCoreTerminal, readHerdrCoreSettings, type DockDeps, type HerdrCoreSettings } from "./herdr-core-dock.ts";
 import { createPlacedRuntimeDir, hashedRuntimeDirName, PlacedRunOwner } from "./placed-run-owner.ts";
-import type { PlacementEvidenceProof, PlacementMachineAccess, PlacementOwnedPane, PlacementOwnedRun, PlacementPaneHost, PlacementPromptOptions, PlacementReconnectCheck, PlacementRunState, PlacementSockets } from "./placement-host.ts";
+import type { PlacementEvidenceProof, PlacementLaunchRequest, PlacementMachineAccess, PlacementOwnedPane, PlacementOwnedRun, PlacementPaneHost, PlacementPromptOptions, PlacementReconnectCheck, PlacementRunState, PlacementSockets, PlacementStartOptions } from "./placement-host.ts";
 
 interface HcTerminal {
 	address?: string;
@@ -108,13 +109,35 @@ export const herdrCoreHost = {
 } satisfies PlacementPaneHost<HerdrCoreConnection, HerdrCoreCandidate>;
 
 export class HerdrCorePlacedRunOwner extends PlacedRunOwner<HerdrCoreConnection, HerdrCoreLocalMachineReference> {
-	private constructor(machine: HerdrCoreLocalMachineReference, runId: string, runtimeDir: string, connection: HerdrCoreConnection, access: PlacementMachineAccess) {
+	#settings: HerdrCoreSettings;
+	#dockDeps: DockDeps;
+	#docked = false;
+	/** Why the configured dock did not happen, so a caller can report it; undefined when docked or not configured. */
+	dockFailure?: string;
+	private constructor(machine: HerdrCoreLocalMachineReference, runId: string, runtimeDir: string, connection: HerdrCoreConnection, access: PlacementMachineAccess, settings: HerdrCoreSettings, dockDeps: DockDeps = {}) {
 		super(machine, runId, runtimeDir, connection, herdrCoreHost, access);
+		this.#settings = settings;
+		this.#dockDeps = dockDeps;
 	}
-	override cleanup(): Promise<void> { return super.cleanup(true); }
-	static async create(machine: HerdrCoreLocalMachineReference, runId: string): Promise<HerdrCorePlacedRunOwner> {
+	get docked(): boolean { return this.#docked; }
+	/** Docks the new terminal when `subagents.herdrCore.dock` asks for it; the launch itself never depends on the Herdr app CLI. */
+	override async launch(request: PlacementLaunchRequest, onPane: (owned: PlacementOwnedPane) => Promise<void>, options: PlacementStartOptions = {}): Promise<{ owned: PlacementOwnedPane; terminalId: string; argv: string[] }> {
+		const launched = await super.launch(request, onPane, options);
+		if (this.#settings.dock !== "off" && this.terminalId) {
+			const docked = await dockHerdrCoreTerminal(this.terminalId, this.#settings.dock, this.#dockDeps);
+			this.#docked = docked.ok;
+			if (!docked.ok) this.dockFailure = docked.error;
+		}
+		return launched;
+	}
+	/**
+	 * A docked terminal is a pane the user can close, so like Herdr and Rex a finished child keeps it with its idle Pi,
+	 * while an aborted or failed launch still closes it. Without a pane there is nothing to close, so the Pi is ended with the run as before.
+	 */
+	override cleanup(closeStartedPane = true): Promise<void> { return super.cleanup(closeStartedPane || !this.#docked); }
+	static async create(machine: HerdrCoreLocalMachineReference, runId: string, settings?: HerdrCoreSettings): Promise<HerdrCorePlacedRunOwner> {
 		const access = localMachineAccess({ env: { ...process.env, TMPDIR: "/tmp" } });
 		const runtimeDir = await createPlacedRuntimeDir(access, hashedRuntimeDirName(runId));
-		return new HerdrCorePlacedRunOwner(machine, runId, runtimeDir, connectHerdrCore(machine), access);
+		return new HerdrCorePlacedRunOwner(machine, runId, runtimeDir, connectHerdrCore(machine), access, settings ?? readHerdrCoreSettings(machine.cwd));
 	}
 }

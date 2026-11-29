@@ -294,6 +294,14 @@ With `"fork"`, the setting uses the existing implicit-fork behavior. A launch st
 
 Sets the OpenAI `service_tier` that `fast: true` requests for native children using Pi's OpenAI Responses or Codex Responses adapter: `"priority"` (default) or `"ultrafast"`. An explicit tier already on the request takes precedence. If this config file is invalid, a Fast launch fails instead of falling back to Priority. Whether the requested tier is available depends on the model and account.
 
+## `herdrCore`
+
+```json
+{ "herdrCore": { "dock": "right" } }
+```
+
+How the Herdr app shows a child placed with `machine: "local"` inside a Herdr Core terminal (the Herdr app 0.1.x). Herdr Core starts such a child as a headless terminal in the agent tree, with no pane of its own. `dock` runs `herdr-app do terminal.keep` for the new terminal: `"right"` or `"down"` splits it off the focused pane, `"tab"` gives it a tab, `"peek"` opens it as a transient overlay and `"off"` (default) leaves it in the agent tree. A docked child behaves like a Herdr or Rex child afterwards: when its run finishes, its Pi stays open, idle, until you close the pane; an aborted run or a failed launch still closes it. An undocked child's Pi is ended with its run as before. `HERDR_APP_BIN` overrides the `herdr-app` path. Docking is best-effort: a missing or refusing Herdr app CLI never fails the launch, and the child then ends with its run. Project settings override user settings; an unknown option or place fails the launch naming the settings file.
+
 ## `forkContext`
 
 ```json

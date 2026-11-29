@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe, it } from "node:test";
+import { dockCommand, dockHerdrCoreTerminal, HERDR_CORE_DOCK_PLACES, readHerdrCoreSettings } from "../../src/runs/shared/herdr-core-dock.ts";
+import { HerdrCorePlacedRunOwner, type HerdrCoreConnection } from "../../src/runs/shared/herdr-core-host.ts";
+import type { PlacementCommandResult } from "../../src/runs/shared/placement-host.ts";
+import { getAgentDir, getProjectConfigDir } from "../../src/shared/utils.ts";
+import type { HerdrCoreLocalMachineReference } from "../../src/shared/types.ts";
+
+const machine: HerdrCoreLocalMachineReference = { provider: "herdr-core", id: "local", socket: "/tmp/hc.sock", parentTerminal: "t1", cwd: "/repo" };
+
+/** Settings files keyed by absolute path; reads of other paths fail with ENOENT like the real filesystem. */
+function settingsFiles(files: Record<string, string>) {
+	return {
+		readFile: (file: string) => { if (file in files) return files[file]!; throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); },
+		exists: (file: string) => file in files,
+	};
+}
+
+const USER = path.join(getAgentDir(), "settings.json");
+const PROJECT = path.join(getProjectConfigDir("/repo"), "settings.json");
+
+describe("Herdr Core dock settings", () => {
+	it("defaults to off when nothing is configured", () => {
+		assert.deepEqual(readHerdrCoreSettings("/repo", { ...settingsFiles({}), exists: () => false }), { dock: "off" });
+	});
+
+	it("reads user settings and lets project settings override them", () => {
+		const deps = settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: { dock: "right" } } }), [PROJECT]: JSON.stringify({ subagents: { herdrCore: { dock: "tab" } } }) });
+		assert.deepEqual(readHerdrCoreSettings("/repo", deps), { dock: "tab" });
+		assert.deepEqual(readHerdrCoreSettings("/elsewhere", { ...deps, exists: (file) => file === USER }), { dock: "right" });
+	});
+
+	it("accepts every documented place and off", () => {
+		for (const place of [...HERDR_CORE_DOCK_PLACES, "off"]) {
+			assert.deepEqual(readHerdrCoreSettings("/repo", settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: { dock: place } } }) })), { dock: place });
+		}
+	});
+
+	it("fails the launch naming the file for an invalid place or an unknown option", () => {
+		assert.throws(() => readHerdrCoreSettings("/repo", settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: { dock: "sideways" } } }) })), /settings\.json' sets 'subagents\.herdrCore\.dock' to 'sideways'/);
+		assert.throws(() => readHerdrCoreSettings("/repo", settingsFiles({ [PROJECT]: JSON.stringify({ subagents: { herdrCore: { keepOnFinish: true } } }) })), /unknown herdrCore option\(s\) 'keepOnFinish'/);
+		assert.throws(() => readHerdrCoreSettings("/repo", settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: "right" } }) })), /something other than an object/);
+	});
+
+	it("reports a malformed settings file instead of ignoring it", () => {
+		assert.throws(() => readHerdrCoreSettings("/repo", settingsFiles({ [USER]: "{not json" })), /Failed to read settings file/);
+	});
+});
+
+describe("Herdr Core dock command", () => {
+	it("keeps the terminal in a split or tab, or peeks at it", () => {
+		assert.deepEqual(dockCommand("right", "t7"), { args: ["do", "terminal.keep", JSON.stringify({ terminal: "t7", place: "right" })] });
+		assert.deepEqual(dockCommand("down", "t7"), { args: ["do", "terminal.keep", JSON.stringify({ terminal: "t7", place: "down" })] });
+		assert.deepEqual(dockCommand("tab", "t7"), { args: ["do", "terminal.keep", JSON.stringify({ terminal: "t7" })] });
+		assert.deepEqual(dockCommand("peek", "t7"), { args: ["do", "terminal.peek", JSON.stringify({ terminal: "t7" })] });
+	});
+
+	it("runs herdr-app do with the terminal and reports refusals, a missing CLI, and HERDR_APP_BIN", async () => {
+		const seen: Array<{ bin: string; args: string[] }> = [];
+		const run = async (bin: string, args: string[]): Promise<PlacementCommandResult> => { seen.push({ bin, args }); return { status: 0, stdout: '{"pending":true,"terminal":"t7"}', stderr: "" }; };
+		assert.deepEqual(await dockHerdrCoreTerminal("t7", "right", { run, env: {} }), { ok: true });
+		assert.equal(seen[0]?.bin, "herdr-app");
+		assert.deepEqual(await dockHerdrCoreTerminal("t7", "tab", { run, env: { HERDR_APP_BIN: "/opt/herdr/bin/herdr-app" } }), { ok: true });
+		assert.equal(seen[1]?.bin, "/opt/herdr/bin/herdr-app");
+
+		const refused = await dockHerdrCoreTerminal("t7", "right", { run: async () => ({ status: 0, stdout: '{"error":{"message":"terminal.keep needs terminal"}}', stderr: "" }), env: {} });
+		assert.equal(refused.ok, false);
+		if (!refused.ok) assert.match(refused.error, /needs terminal/);
+
+		const missing = await dockHerdrCoreTerminal("t7", "right", { run: async () => ({ status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawn herdr-app ENOENT"), { code: "ENOENT" }) }), env: {} });
+		assert.equal(missing.ok, false);
+		if (!missing.ok) assert.match(missing.error, /not found/);
+
+		const failed = await dockHerdrCoreTerminal("t7", "right", { run: async () => ({ status: 1, stdout: "", stderr: "no window open" }), env: {} });
+		assert.deepEqual(failed, { ok: false, error: "no window open" });
+	});
+
+	it("retries only a 'no running terminal' refusal, which is the app's view lagging a new terminal", async () => {
+		const slept: number[] = [];
+		let attempts = 0;
+		const lagging = async (): Promise<PlacementCommandResult> => { attempts++; return attempts < 3 ? { status: 0, stdout: JSON.stringify({ error: 'no running terminal "t7"' }), stderr: "" } : { status: 0, stdout: '{"pane":"p1"}', stderr: "" }; };
+		assert.deepEqual(await dockHerdrCoreTerminal("t7", "right", { run: lagging, env: {}, sleep: async (ms) => { slept.push(ms); }, retry: { intervalMs: 250 } }), { ok: true });
+		assert.equal(attempts, 3);
+		assert.deepEqual(slept, [250, 250]);
+
+		attempts = 0;
+		const refused = async (): Promise<PlacementCommandResult> => { attempts++; return { status: 0, stdout: '{"error":{"message":"terminal.keep needs terminal"}}', stderr: "" }; };
+		const outcome = await dockHerdrCoreTerminal("t7", "right", { run: refused, env: {}, sleep: async () => { assert.fail("a different refusal is not retried"); }, retry: { attempts: 5 } });
+		assert.equal(outcome.ok, false);
+		assert.equal(attempts, 1);
+
+		attempts = 0;
+		const never = async (): Promise<PlacementCommandResult> => { attempts++; return { status: 0, stdout: JSON.stringify({ error: 'no running terminal "t7"' }), stderr: "" }; };
+		const exhausted = await dockHerdrCoreTerminal("t7", "right", { run: never, env: {}, sleep: async () => {}, retry: { attempts: 4, intervalMs: 1 } });
+		assert.equal(exhausted.ok, false);
+		assert.equal(attempts, 4);
+		if (!exhausted.ok) assert.match(exhausted.error, /no running terminal/);
+	});
+});
+
+function connection(calls: Array<{ method: string; params: Record<string, unknown> }>): HerdrCoreConnection {
+	const terminal = { address: "t2", parent: "t1", state: "live", labels: { "pi-subagents.run": "run", "pi-subagents.agent": "pi-run" } };
+	return {
+		parentTerminal: "t1",
+		client: {
+			async call(method, params = {}) { calls.push({ method, params }); if (method === "terminal.run" || method === "terminal.get" || method === "terminal.kill") return terminal as never; return {} as never; },
+			async subscribe() { return () => {}; },
+			async subscribeParams(_params, _listener, _lost, accepts) { assert.equal(accepts?.({ terminals: [terminal] }), true); return () => {}; },
+		},
+		async forwardRemoteSocket(socketPath) { return { socketPath, async close() {} }; },
+		async close() {},
+	};
+}
+
+describe("Herdr Core placed-run owner docking", { skip: process.platform === "win32" }, () => {
+	function ownerWith(calls: Array<{ method: string; params: Record<string, unknown> }>, settings: { dock: string }, dockRun: (bin: string, args: string[]) => Promise<PlacementCommandResult>) {
+		const Owner = HerdrCorePlacedRunOwner as unknown as new (machine: HerdrCoreLocalMachineReference, runId: string, runtimeDir: string, connection: HerdrCoreConnection, access: unknown, settings: { dock: string }, dockDeps: { run: typeof dockRun; env: NodeJS.ProcessEnv }) => HerdrCorePlacedRunOwner;
+		const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-core-dock-owner-"));
+		return new Owner(machine, "run", runtimeDir, connection(calls), { shellCommand() { return "remove"; }, run() { return { status: 0, stdout: "", stderr: "" }; } }, settings, { run: dockRun, env: {} });
+	}
+
+	it("docks the new terminal after launch and keeps it with its idle Pi when the run finishes", async () => {
+		const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+		const docked: string[] = [];
+		const owner = ownerWith(calls, { dock: "right" }, async (_bin, args) => { docked.push(args.join(" ")); return { status: 0, stdout: "{\"pending\":true}", stderr: "" }; });
+		try {
+			await owner.launch({ kind: "pi", name: "pi-run", args: [] }, () => owner.subscribe(() => {}, () => {}));
+			assert.equal(owner.docked, true);
+			assert.equal(owner.dockFailure, undefined);
+			assert.deepEqual(docked, [`do terminal.keep ${JSON.stringify({ terminal: "t2", place: "right" })}`]);
+			await owner.cleanup(false);
+			assert.ok(!calls.some((call) => call.method === "terminal.kill"), "a docked finished child keeps its terminal");
+		} finally { await owner.cleanup(true); }
+	});
+
+	it("still closes a docked terminal when the run is aborted or the launch fails", async () => {
+		const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+		const owner = ownerWith(calls, { dock: "tab" }, async () => ({ status: 0, stdout: "{}", stderr: "" }));
+		try {
+			await owner.launch({ kind: "pi", name: "pi-run", args: [] }, () => owner.subscribe(() => {}, () => {}));
+			await owner.cleanup(true);
+			assert.ok(calls.some((call) => call.method === "terminal.kill"), "an aborted docked child is closed");
+		} finally { await owner.cleanup(false); }
+	});
+
+	it("keeps ending an undocked or unsuccessfully docked child with the run", async () => {
+		for (const [settings, run] of [
+			[{ dock: "off" }, async (): Promise<PlacementCommandResult> => { throw new Error("herdr-app must not run when dock is off"); }],
+			[{ dock: "right" }, async (): Promise<PlacementCommandResult> => ({ status: null, stdout: "", stderr: "", error: Object.assign(new Error("ENOENT"), { code: "ENOENT" }) })],
+		] as const) {
+			const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+			const owner = ownerWith(calls, settings, run);
+			try {
+				await owner.launch({ kind: "pi", name: "pi-run", args: [] }, () => owner.subscribe(() => {}, () => {}));
+				assert.equal(owner.docked, false);
+				assert.equal(owner.dockFailure !== undefined, settings.dock !== "off", "a failed dock is reported; an unconfigured one is not");
+				await owner.cleanup(false);
+				assert.ok(calls.some((call) => call.method === "terminal.kill"), `${settings.dock}: the Pi ends with the run when it has no pane`);
+			} finally { await owner.cleanup(true); }
+		}
+	});
+});
