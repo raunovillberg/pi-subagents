@@ -101,6 +101,17 @@ describe("Herdr Core dock command", () => {
 		resetHerdrAppFocusProbe();
 	});
 
+	it("still docks when the app refuses the focus argument in words it does not know", async () => {
+		const seen: string[] = [];
+		const run = async (_bin: string, args: string[]): Promise<PlacementCommandResult> => {
+			seen.push(args.join(" "));
+			const payload = args[0] === "do" ? (JSON.parse(args[2]!) as { focus?: boolean }) : {};
+			return { status: 0, stdout: JSON.stringify("focus" in payload ? { error: "bad request" } : { pending: true }), stderr: "" };
+		};
+		assert.deepEqual(await dockHerdrCoreTerminal("t7", "right", { run, env: {}, sleep: async () => {} }), { ok: true });
+		assert.deepEqual(seen, ["status", 'do terminal.keep {"terminal":"t7","place":"right","focus":false}', 'do terminal.keep {"terminal":"t7","place":"right"}']);
+	});
+
 	it("hands the focus back to the pane the user was on once the child's pane exists, except for peek", async () => {
 		resetHerdrAppFocusProbe();
 		const focusedCommand = (args: string[]) => (args[0] === "status" ? "status" : args[1] === "pane.focus" ? `pane.focus ${JSON.parse(args[2]).pane ? "back" : "child"}` : "focus" in JSON.parse(args[2]) ? "keep focus" : "keep");

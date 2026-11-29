@@ -120,8 +120,9 @@ async function appDo(run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, 
 	if (command === "terminal.keep" && keepFocusSupport !== "no") {
 		const probed = await exec({ ...payload, focus: false });
 		if (probed.ok) { keepFocusSupport = "yes"; return probed; }
+		// Only this app's own "unknown argument" wording is remembered as "no focus support". Anything else (a lagging
+		// terminal, a refusal we do not know) is left to the plain keep below, so a new wording never blocks the dock.
 		if (UNKNOWN_FOCUS_ARGUMENT.test(probed.error)) keepFocusSupport = "no";
-		else return probed;
 	}
 	return exec(payload);
 }
