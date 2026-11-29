@@ -64,7 +64,7 @@ describe("Herdr Core dock command", () => {
 		assert.deepEqual(await dockHerdrCoreTerminal("t7", "right", { run, env: {} }), { ok: true });
 		assert.equal(seen[0]?.bin, "herdr-app");
 		assert.deepEqual(await dockHerdrCoreTerminal("t7", "tab", { run, env: { HERDR_APP_BIN: "/opt/herdr/bin/herdr-app" } }), { ok: true });
-		assert.equal(seen[1]?.bin, "/opt/herdr/bin/herdr-app");
+		assert.equal(seen.at(-1)?.bin, "/opt/herdr/bin/herdr-app");
 
 		const refused = await dockHerdrCoreTerminal("t7", "right", { run: async () => ({ status: 0, stdout: '{"error":{"message":"terminal.keep needs terminal"}}', stderr: "" }), env: {} });
 		assert.equal(refused.ok, false);
@@ -78,22 +78,42 @@ describe("Herdr Core dock command", () => {
 		assert.deepEqual(failed, { ok: false, error: "no window open" });
 	});
 
+	it("hands the focus back to the pane the user was on once the child's pane exists, except for peek", async () => {
+		const focusedCommand = (args: string[]) => (args[0] === "status" ? "status" : args[1] === "pane.focus" ? `pane.focus ${JSON.parse(args[2]).pane ? "back" : "child"}` : "keep");
+		for (const [place, expected] of [
+			["right", ["status", "keep", "pane.focus child", "pane.focus back"]],
+			["tab", ["status", "keep", "pane.focus child", "pane.focus back"]],
+			["peek", ["keep"]],
+		] as const) {
+			const seen: string[] = [];
+			const run = async (_bin: string, args: string[]): Promise<PlacementCommandResult> => {
+				seen.push(focusedCommand(args));
+				return { status: 0, stdout: args[0] === "status" ? '{"focused_pane":"pa-user"}' : '{"ok":true}', stderr: "" };
+			};
+			assert.deepEqual(await dockHerdrCoreTerminal("t7", place, { run, env: {}, sleep: async () => {} }), { ok: true }, place);
+			assert.deepEqual(seen, expected, place);
+		}
+	});
+
 	it("retries only a 'no running terminal' refusal, which is the app's view lagging a new terminal", async () => {
 		const slept: number[] = [];
 		let attempts = 0;
-		const lagging = async (): Promise<PlacementCommandResult> => { attempts++; return attempts < 3 ? { status: 0, stdout: JSON.stringify({ error: 'no running terminal "t7"' }), stderr: "" } : { status: 0, stdout: '{"pane":"p1"}', stderr: "" }; };
+		const lagging = async (_bin: string, args: string[]): Promise<PlacementCommandResult> => {
+			if (args[0] !== "do" || args[1] !== "terminal.keep") return { status: 0, stdout: '{"focused_pane":"pa-user"}', stderr: "" };
+			attempts++; return attempts < 3 ? { status: 0, stdout: JSON.stringify({ error: 'no running terminal "t7"' }), stderr: "" } : { status: 0, stdout: '{"pane":"p1"}', stderr: "" };
+		};
 		assert.deepEqual(await dockHerdrCoreTerminal("t7", "right", { run: lagging, env: {}, sleep: async (ms) => { slept.push(ms); }, retry: { intervalMs: 250 } }), { ok: true });
 		assert.equal(attempts, 3);
 		assert.deepEqual(slept, [250, 250]);
 
 		attempts = 0;
-		const refused = async (): Promise<PlacementCommandResult> => { attempts++; return { status: 0, stdout: '{"error":{"message":"terminal.keep needs terminal"}}', stderr: "" }; };
+		const refused = async (_bin: string, args: string[]): Promise<PlacementCommandResult> => { if (args[1] !== "terminal.keep") return { status: 0, stdout: "{}", stderr: "" }; attempts++; return { status: 0, stdout: '{"error":{"message":"terminal.keep needs terminal"}}', stderr: "" }; };
 		const outcome = await dockHerdrCoreTerminal("t7", "right", { run: refused, env: {}, sleep: async () => { assert.fail("a different refusal is not retried"); }, retry: { attempts: 5 } });
 		assert.equal(outcome.ok, false);
 		assert.equal(attempts, 1);
 
 		attempts = 0;
-		const never = async (): Promise<PlacementCommandResult> => { attempts++; return { status: 0, stdout: JSON.stringify({ error: 'no running terminal "t7"' }), stderr: "" }; };
+		const never = async (_bin: string, args: string[]): Promise<PlacementCommandResult> => { if (args[1] === "terminal.keep") attempts++; return { status: 0, stdout: JSON.stringify({ error: 'no running terminal "t7"' }), stderr: "" }; };
 		const exhausted = await dockHerdrCoreTerminal("t7", "right", { run: never, env: {}, sleep: async () => {}, retry: { attempts: 4, intervalMs: 1 } });
 		assert.equal(exhausted.ok, false);
 		assert.equal(attempts, 4);
@@ -126,7 +146,7 @@ describe("Herdr Core placed-run owner docking", { skip: process.platform === "wi
 	it("docks the new terminal after launch and still ends it, pane included, when the run finishes", async () => {
 		const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
 		const docked: string[] = [];
-		const owner = ownerWith(calls, { dock: "right" }, async (_bin, args) => { docked.push(args.join(" ")); return { status: 0, stdout: "{\"pending\":true}", stderr: "" }; });
+		const owner = ownerWith(calls, { dock: "right" }, async (_bin, args) => { if (args[0] === "do") docked.push(args.join(" ")); return { status: 0, stdout: "{\"pending\":true}", stderr: "" }; });
 		try {
 			await owner.launch({ kind: "pi", name: "pi-run", args: [] }, () => owner.subscribe(() => {}, () => {}));
 			assert.equal(owner.docked, true);

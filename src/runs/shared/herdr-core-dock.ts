@@ -190,6 +190,13 @@ export async function dockHerdrCoreTerminal(terminalId: string, place: HerdrCore
 		return outcome;
 	}
 	const { args } = dockCommand(place, terminalId);
+	// The app focuses a pane as soon as it gives the terminal one. "peek" is an explicit look at the child, so it keeps
+	// the focus; every other place hands the focus straight back to the pane the user was on, so keystrokes typed while
+	// a child lands stay in the orchestrator. The hand-back happens once the pane exists, which leaves a window of
+	// roughly 200 ms in which the child has the focus.
+	const restoreFocus = place !== "peek" ? appReply(await run("herdr-app", ["status"], { env, timeout: 10_000 })) : undefined;
+	const focused = restoreFocus?.ok ? (restoreFocus.body as AppStatus).focused_pane : undefined;
+	const retry = { attempts, intervalMs };
 	let last: { ok: false; error: string } = { ok: false, error: "" };
 	for (let attempt = 1; attempt <= attempts; attempt++) {
 		const result = await run(bin, args, { env, timeout: 10_000 });
@@ -198,7 +205,12 @@ export async function dockHerdrCoreTerminal(terminalId: string, place: HerdrCore
 				? `The Herdr app CLI '${bin}' was not found. Set HERDR_APP_BIN or install Herdr.`
 				: `Could not run '${bin}': ${result.error.message}` };
 		}
-		if (result.status === 0 && !/"error"/.test(result.stdout)) return { ok: true };
+		if (result.status === 0 && !/"error"/.test(result.stdout)) {
+			// Wait for the pane to exist before restoring, or the app applies the new pane's focus after our restore.
+			if (focused) await appDoEventually(run, env, sleep, "pane.focus", { terminal: terminalId }, retry);
+			if (focused) await appDo(run, env, "pane.focus", { pane: focused });
+			return { ok: true };
+		}
 		last = { ok: false, error: (result.stderr || result.stdout).trim().slice(0, 500) || `herdr-app exited with code ${result.status}.` };
 		if (!/no running terminal/iu.test(last.error) || attempt === attempts) return last;
 		await sleep(intervalMs);
