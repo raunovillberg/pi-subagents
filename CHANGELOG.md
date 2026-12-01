@@ -15,6 +15,9 @@
 
 ### Added
 
+- `subagents.herdrCore.dock: "stack"` now sizes the column it builds: after every dock, and when a docked child's pane closes, the Herdr app's `pane.size_managed` gives the orchestrator `subagents.herdrCore.dockMainPercent` of its tab (default 50, a whole number from 10 to 90) and splits the rest evenly among its children, instead of halving on each split (50/25/25 with three). Best-effort — the app refuses a tab that holds any other pane.
+- A placed child's pane is named in lower case: a run id with capitals used to name an agent Herdr refuses.
+
 - A fan-out child can run in a pane on this machine (`machine: "local"`): an agent with `allowNestedSubagents: true` or the `subagent` tool in its `tools` used to be refused ("Nested delegation from a pane-native remote Pi is not supported"). Its pane now gets the same child-boundary `subagent` tool a headless fan-out child gets, with its depth cap, allowed agents, supervisor channel and tree pool, while its own launches stay headless; a grandchild given `machine`, or a fan-out child on a remote machine, is still refused with the reason.
 - Placed children under `treeConcurrencyLimit` attach to the tree slot their launcher claimed for them instead of taking a second one, so a pane's run is counted once and yields its slot while it is idle or blocked. A fan-out child's own `subagent` tool lends the handle its process already attached (runner bootstrap or pane bridge), so a run has one handle, not two.
 

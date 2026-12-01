@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, it } from "node:test";
-import { dockCommand, dockHerdrCoreTerminal, HERDR_CORE_DOCK_PLACES, readHerdrCoreSettings, resetHerdrAppFocusProbe } from "../../src/runs/shared/herdr-core-dock.ts";
+import { dockCommand, dockHerdrCoreTerminal, HERDR_CORE_DOCK_PLACES, readHerdrCoreSettings, resetHerdrAppFocusProbe, stackPanes } from "../../src/runs/shared/herdr-core-dock.ts";
 import { HerdrCorePlacedRunOwner, type HerdrCoreConnection } from "../../src/runs/shared/herdr-core-host.ts";
 import type { PlacementCommandResult } from "../../src/runs/shared/placement-host.ts";
 import { getAgentDir, getProjectConfigDir } from "../../src/shared/utils.ts";
@@ -27,18 +27,29 @@ const PROJECT = path.join(getProjectConfigDir("/repo"), "settings.json");
 
 describe("Herdr Core dock settings", () => {
 	it("defaults to off when nothing is configured", () => {
-		assert.deepEqual(readHerdrCoreSettings("/repo", { ...settingsFiles({}), exists: () => false }), { dock: "off" });
+		assert.deepEqual(readHerdrCoreSettings("/repo", { ...settingsFiles({}), exists: () => false }), { dock: "off", dockMainPercent: 50 });
 	});
 
 	it("reads user settings and lets project settings override them", () => {
 		const deps = settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: { dock: "right" } } }), [PROJECT]: JSON.stringify({ subagents: { herdrCore: { dock: "tab" } } }) });
-		assert.deepEqual(readHerdrCoreSettings("/repo", deps), { dock: "tab" });
-		assert.deepEqual(readHerdrCoreSettings("/elsewhere", { ...deps, exists: (file) => file === USER }), { dock: "right" });
+		assert.deepEqual(readHerdrCoreSettings("/repo", deps), { dock: "tab", dockMainPercent: 50 });
+		assert.deepEqual(readHerdrCoreSettings("/elsewhere", { ...deps, exists: (file) => file === USER }), { dock: "right", dockMainPercent: 50 });
 	});
 
 	it("accepts every documented place and off", () => {
 		for (const place of [...HERDR_CORE_DOCK_PLACES, "off"]) {
-			assert.deepEqual(readHerdrCoreSettings("/repo", settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: { dock: place } } }) })), { dock: place });
+			assert.deepEqual(readHerdrCoreSettings("/repo", settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: { dock: place } } }) })), { dock: place, dockMainPercent: 50 });
+		}
+	});
+
+	it("reads the orchestrator's share of the tab, project over user, and fails naming the file when it is not a whole number from 10 to 90", () => {
+		const deps = settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: { dock: "stack", dockMainPercent: 60 } } }), [PROJECT]: JSON.stringify({ subagents: { herdrCore: { dockMainPercent: 55 } } }) });
+		assert.deepEqual(readHerdrCoreSettings("/repo", deps), { dock: "stack", dockMainPercent: 55 });
+		assert.deepEqual(readHerdrCoreSettings("/elsewhere", { ...deps, exists: (file) => file === USER }), { dock: "stack", dockMainPercent: 60 });
+		// A project file that names only the dock keeps the user's share.
+		assert.deepEqual(readHerdrCoreSettings("/repo", settingsFiles({ [USER]: JSON.stringify({ subagents: { herdrCore: { dockMainPercent: 60 } } }), [PROJECT]: JSON.stringify({ subagents: { herdrCore: { dock: "tab" } } }) })), { dock: "tab", dockMainPercent: 60 });
+		for (const bad of [0, 95, 60.5, "60", null]) {
+			assert.throws(() => readHerdrCoreSettings("/repo", settingsFiles({ [PROJECT]: JSON.stringify({ subagents: { herdrCore: { dockMainPercent: bad } } }) })), /settings\.json' sets 'subagents\.herdrCore\.dockMainPercent' to .*use a whole number from 10 to 90/);
 		}
 	});
 
@@ -221,7 +232,10 @@ describe("Herdr Core placed-run owner docking", { skip: process.platform === "wi
 });
 
 /** A scripted Herdr app: records every call; `status` reports the focused pane; pane.focus of a terminal that is not yet "ready" is refused once. */
-function fakeApp(options: { focusedPane?: string; notReady?: Set<string> } = {}) {
+/** Every terminal a fake app has given a pane so far, in order: the app's `ls` lists them as the anchor's sub-agents. */
+const dockedTerminals: string[] = [];
+
+function fakeApp(options: { focusedPane?: string; notReady?: Set<string>; refuseSize?: boolean; extraPanes?: boolean } = {}) {
 	const calls: string[] = [];
 	const ready = new Set(options.notReady ?? []);
 	const gone = new Set<string>();
@@ -231,6 +245,7 @@ function fakeApp(options: { focusedPane?: string; notReady?: Set<string> } = {})
 		const ok = (body: Record<string, unknown>) => ({ status: 0, stdout: JSON.stringify(body), stderr: "" });
 		if (bin !== "herdr-app") return { status: null, stdout: "", stderr: "", error: Object.assign(new Error(`unexpected ${bin}`), { code: "ENOENT" }) };
 		if (args[0] === "status") return ok({ focused_pane: options.focusedPane ?? "p-user", tab: "tb1" });
+		if (args[0] === "ls") return ok({ spaces: [{ tabs: [{ terminals: [{ terminal: "t14", pane: "pane-of-t14", sub_agents: [...dockedTerminals] }, ...dockedTerminals.map((terminal) => ({ terminal, pane: `pane-of-${terminal}` })), ...(options.extraPanes ? [{ terminal: "t99", pane: "pane-of-t99" }] : [])] }] }] });
 		if (args[0] !== "do") throw new Error(`unexpected herdr-app ${call}`);
 		const payload = JSON.parse(args[2]!) as { terminal?: string; pane?: string; place?: string };
 		if (args[1] === "pane.focus") {
@@ -239,7 +254,8 @@ function fakeApp(options: { focusedPane?: string; notReady?: Set<string> } = {})
 			return ok({ ok: true, pane: `pane-of-${target}` });
 		}
 		if (args[1] === "terminal.keep" && "focus" in payload) return { status: 0, stdout: JSON.stringify({ error: "terminal.keep: unknown argument(s): focus; valid arguments: terminal, place" }), stderr: "" };
-		if (args[1] === "terminal.keep") return ok({ pending: true, terminal: payload.terminal, pane: `pane-of-${payload.terminal}` });
+		if (args[1] === "terminal.keep") { if (!dockedTerminals.includes(payload.terminal!)) dockedTerminals.push(payload.terminal!); return ok({ pending: true, terminal: payload.terminal, pane: `pane-of-${payload.terminal}` }); }
+		if (args[1] === "pane.size_managed") return options.refuseSize ? { status: 0, stdout: JSON.stringify({ error: "tab does not contain exactly the expected agent panes" }), stderr: "" } : ok({ changed: true });
 		throw new Error(`unexpected command ${call}`);
 	};
 	return { calls, gone, deps: { run, env: {}, sleep: async () => {}, retry: { attempts: 3, intervalMs: 1 }, anchor: { terminal: "t14" } } };
@@ -256,6 +272,9 @@ describe("Herdr Core stack dock", () => {
 			"do terminal.keep {\"terminal\":\"t20\",\"place\":\"right\"}",
 			"do pane.focus {\"terminal\":\"t20\"}",
 			"do pane.focus {\"pane\":\"p-user\"}",
+			// The user's focus back first; then the column, sized evenly by the app.
+			"ls",
+			'do pane.size_managed {"main":"pane-of-t14","agents":["pane-of-t20"],"direction":"right","main_percent":50}',
 		]);
 	});
 
@@ -270,7 +289,31 @@ describe("Herdr Core stack dock", () => {
 			"do terminal.keep {\"terminal\":\"t21\",\"place\":\"down\"}",
 			"do pane.focus {\"terminal\":\"t21\"}",
 			"do pane.focus {\"pane\":\"p-user\"}",
+			"ls",
+			'do pane.size_managed {"main":"pane-of-t14","agents":["pane-of-t20","pane-of-t21"],"direction":"right","main_percent":50}',
 		]);
+	});
+
+	it("sizes the column with the orchestrator's configured share of the tab", async () => {
+		const app = fakeApp({ focusedPane: "p-user" });
+		assert.deepEqual(await dockHerdrCoreTerminal("t28", "stack", { ...app.deps, mainPercent: 60 }), { ok: true });
+		const sized = app.calls.at(-1)!;
+		assert.match(sized, /^do pane\.size_managed \{"main":"pane-of-t14","agents":\[.*"pane-of-t28"\],"direction":"right","main_percent":60\}$/u);
+	});
+
+	it("keeps the dock when the app refuses to size a tab that holds other panes, and tries a few times", async () => {
+		const app = fakeApp({ refuseSize: true });
+		assert.deepEqual(await dockHerdrCoreTerminal("t27", "stack", app.deps), { ok: true });
+		assert.equal(app.calls.filter((c) => c.startsWith("do pane.size_managed")).length, 4);
+		assert.ok(app.calls.includes("do terminal.keep {\"terminal\":\"t27\",\"place\":\"down\"}"));
+	});
+
+	it("reads the column from the app's listing, and nothing when the anchor has no child or pane", () => {
+		const listing = { spaces: [{ tabs: [{ terminals: [{ terminal: "t14", pane: "p14", sub_agents: ["t20", "t21", "t404"] }, { terminal: "t20", pane: "p20" }, { terminal: "t21", pane: "p21" }] }] }] };
+		assert.deepEqual(stackPanes(listing, "t14"), { main: "p14", agents: ["p20", "p21"] });
+		assert.equal(stackPanes(listing, "t99"), undefined);
+		assert.equal(stackPanes({ spaces: [{ tabs: [{ terminals: [{ terminal: "t14", sub_agents: [] }] }] }] }, "t14"), undefined);
+		assert.equal(stackPanes("nope", "t14"), undefined);
 	});
 
 	it("retries a pane the app has not drawn yet instead of failing the stack", async () => {
@@ -287,7 +330,8 @@ describe("Herdr Core stack dock", () => {
 		const focusPrevious = app2.calls.filter((c) => c === "do pane.focus {\"terminal\":\"t22\"}").length;
 		assert.equal(focusPrevious, 3, "the missing sibling is retried before giving up");
 		assert.ok(app2.calls.includes("do terminal.keep {\"terminal\":\"t23\",\"place\":\"right\"}"), "falls back to a new column");
-		assert.equal(app2.calls.at(-1), "do pane.focus {\"pane\":\"p-user\"}");
+		const restore = app2.calls.indexOf("do pane.focus {\"pane\":\"p-user\"}");
+		assert.ok(restore >= 0 && app2.calls.slice(restore + 1).every((c) => c === "ls" || c.startsWith("do pane.size_managed")), "the user's focus is back before the column is sized");
 	});
 
 	it("serializes concurrent stack docks so their focus sequences never interleave", async () => {

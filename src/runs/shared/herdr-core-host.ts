@@ -3,7 +3,7 @@ import { SocketRpcClient, type HerdrRpcClient } from "./herdr-connection.ts";
 import type { HerdrRunIdentity } from "./herdr-placed-run.ts";
 import { localMachineAccess } from "./local-machine-access.ts";
 import { getPiSpawnCommand } from "./pi-spawn.ts";
-import { dockHerdrCoreTerminal, readHerdrCoreSettings, type DockDeps, type HerdrCoreSettings } from "./herdr-core-dock.ts";
+import { balanceStack, dockHerdrCoreTerminal, readHerdrCoreSettings, type DockDeps, type HerdrCoreSettings } from "./herdr-core-dock.ts";
 import { createPlacedRuntimeDir, hashedRuntimeDirName, PlacedRunOwner } from "./placed-run-owner.ts";
 import type { PlacementEvidenceProof, PlacementLaunchRequest, PlacementMachineAccess, PlacementOwnedPane, PlacementOwnedRun, PlacementPaneHost, PlacementPromptOptions, PlacementReconnectCheck, PlacementRunState, PlacementSockets, PlacementStartOptions } from "./placement-host.ts";
 
@@ -124,7 +124,7 @@ export class HerdrCorePlacedRunOwner extends PlacedRunOwner<HerdrCoreConnection,
 	override async launch(request: PlacementLaunchRequest, onPane: (owned: PlacementOwnedPane) => Promise<void>, options: PlacementStartOptions = {}): Promise<{ owned: PlacementOwnedPane; terminalId: string; argv: string[] }> {
 		const launched = await super.launch(request, onPane, options);
 		if (this.#settings.dock !== "off" && this.terminalId) {
-			const docked = await dockHerdrCoreTerminal(this.terminalId, this.#settings.dock, { ...this.#dockDeps, anchor: { terminal: this.machine.parentTerminal } });
+			const docked = await dockHerdrCoreTerminal(this.terminalId, this.#settings.dock, { ...this.#dockDeps, anchor: { terminal: this.machine.parentTerminal }, mainPercent: this.#settings.dockMainPercent });
 			this.#docked = docked.ok;
 			if (!docked.ok) this.dockFailure = docked.error;
 		}
@@ -135,7 +135,11 @@ export class HerdrCorePlacedRunOwner extends PlacedRunOwner<HerdrCoreConnection,
 	 * The close goes through `closeOwnedPane`, which re-reads the terminal and refuses unless it is still labelled
 	 * as this run's child of this Pi's terminal, so a pane the user took over is never closed by mistake.
 	 */
-	override cleanup(): Promise<void> { return super.cleanup(true); }
+	override async cleanup(): Promise<void> {
+		await super.cleanup(true);
+		// A closed child leaves a gap in the column; the app's managed shape evens it out again. Never in the run's way.
+		if (this.#docked && this.#settings.dock === "stack") void balanceStack({ terminal: this.machine.parentTerminal }, { ...this.#dockDeps, mainPercent: this.#settings.dockMainPercent });
+	}
 	static async create(machine: HerdrCoreLocalMachineReference, runId: string, settings?: HerdrCoreSettings): Promise<HerdrCorePlacedRunOwner> {
 		const access = localMachineAccess({ env: { ...process.env, TMPDIR: "/tmp" } });
 		const runtimeDir = await createPlacedRuntimeDir(access, hashedRuntimeDirName(runId));

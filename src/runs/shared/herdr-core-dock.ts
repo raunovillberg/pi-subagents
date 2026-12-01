@@ -7,17 +7,24 @@ import type { PlacementCommandResult } from "./placement-host.ts";
 /**
  * Where the Herdr app shows a placed child: a split of the focused pane, a tab, a transient peek overlay,
  * or `stack`: the first child right of its orchestrator and every later one below the previous sibling,
- * so children of one orchestrator form a single column beside it.
+ * so children of one orchestrator form a single column beside it; after each dock (and each close) the
+ * app's own managed shape sizes that column evenly (`pane.size_managed`), the orchestrator keeping
+ * `dockMainPercent` of the tab (default 50).
  */
 export const HERDR_CORE_DOCK_PLACES = ["right", "down", "tab", "peek", "stack"] as const;
 export type HerdrCoreDockPlace = typeof HERDR_CORE_DOCK_PLACES[number];
 
+/** The share of its tab an orchestrator keeps when its `stack` column is sized evenly; a whole number from 10 to 90. */
+export const DOCK_MAIN_PERCENT_RANGE = [10, 90] as const;
+
 export interface HerdrCoreSettings {
 	/** `off` (default) leaves the child as a headless terminal in the agent tree. */
 	dock: HerdrCoreDockPlace | "off";
+	/** `dockMainPercent`: the orchestrator's share of the tab when a `stack` column is sized evenly (default 50). */
+	dockMainPercent: number;
 }
 
-const DEFAULTS: HerdrCoreSettings = { dock: "off" };
+const DEFAULTS: HerdrCoreSettings = { dock: "off", dockMainPercent: 50 };
 
 export interface HerdrCoreSettingsDeps {
 	readFile?: (file: string) => string;
@@ -59,14 +66,18 @@ function parseSettings(value: unknown, source: string): Partial<HerdrCoreSetting
 	if (value === undefined) return {};
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`'${source}' sets 'subagents.herdrCore' to something other than an object.`);
 	const record = value as Record<string, unknown>;
-	const unknown = Object.keys(record).filter((key) => key !== "dock");
-	if (unknown.length) throw new Error(`'${source}' sets unknown herdrCore option(s) ${unknown.map((key) => `'${key}'`).join(", ")}; only 'dock' is supported.`);
-	const { dock } = record;
-	if (dock === undefined) return {};
+	const unknown = Object.keys(record).filter((key) => key !== "dock" && key !== "dockMainPercent");
+	if (unknown.length) throw new Error(`'${source}' sets unknown herdrCore option(s) ${unknown.map((key) => `'${key}'`).join(", ")}; only 'dock' and 'dockMainPercent' are supported.`);
+	const { dock, dockMainPercent } = record;
+	if (dockMainPercent !== undefined && (typeof dockMainPercent !== "number" || !Number.isInteger(dockMainPercent) || dockMainPercent < DOCK_MAIN_PERCENT_RANGE[0] || dockMainPercent > DOCK_MAIN_PERCENT_RANGE[1])) {
+		throw new Error(`'${source}' sets 'subagents.herdrCore.dockMainPercent' to '${String(dockMainPercent)}'; use a whole number from ${DOCK_MAIN_PERCENT_RANGE[0]} to ${DOCK_MAIN_PERCENT_RANGE[1]}.`);
+	}
+	const percent = dockMainPercent === undefined ? {} : { dockMainPercent };
+	if (dock === undefined) return percent;
 	if (dock !== "off" && !(HERDR_CORE_DOCK_PLACES as readonly unknown[]).includes(dock)) {
 		throw new Error(`'${source}' sets 'subagents.herdrCore.dock' to '${String(dock)}'; use ${[...HERDR_CORE_DOCK_PLACES, "off"].map((place) => `'${place}'`).join(", ")}.`);
 	}
-	return { dock: dock as HerdrCoreDockPlace | "off" };
+	return { dock: dock as HerdrCoreDockPlace | "off", ...percent };
 }
 
 /** User settings first, project settings on top, like machine settings. Invalid values fail the launch naming the file. */
@@ -148,7 +159,7 @@ let dockQueue: Promise<void> = Promise.resolve();
  * `stack`: the first child goes right of the orchestrator's pane, each later one below the previous
  * docked sibling. The sequence focuses panes, so it saves the focused pane first and restores it after.
  */
-async function dockStack(terminalId: string, anchor: { terminal: string }, run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, sleep: NonNullable<DockDeps["sleep"]>, retry: { attempts: number; intervalMs: number }): Promise<{ ok: true } | { ok: false; error: string }> {
+async function dockStack(terminalId: string, anchor: { terminal: string }, run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, sleep: NonNullable<DockDeps["sleep"]>, retry: { attempts: number; intervalMs: number }, mainPercent: number): Promise<{ ok: true } | { ok: false; error: string }> {
 	const status = appReply(await run("herdr-app", ["status"], { env, timeout: 10_000 }));
 	const focused = status.ok ? (status.body as AppStatus).focused_pane : undefined;
 	const anchorPane = await appDoEventually(run, env, sleep, "pane.focus", { terminal: anchor.terminal }, retry);
@@ -164,6 +175,7 @@ async function dockStack(terminalId: string, anchor: { terminal: string }, run: 
 				await appDoEventually(run, env, sleep, "pane.focus", { terminal: terminalId }, retry);
 				stackTails.set(anchor.terminal, terminalId);
 				if (focused) await appDo(run, env, "pane.focus", { pane: focused });
+				await balanceStack(anchor, { run, env, sleep, mainPercent });
 				return { ok: true };
 			}
 		}
@@ -182,7 +194,53 @@ async function dockStack(terminalId: string, anchor: { terminal: string }, run: 
 	await appDoEventually(run, env, sleep, "pane.focus", { terminal: terminalId }, retry);
 	stackTails.set(anchor.terminal, terminalId);
 	if (focused) await appDo(run, env, "pane.focus", { pane: focused });
+	await balanceStack(anchor, { run, env, sleep, mainPercent });
 	return { ok: true };
+}
+
+/** What `herdr-app ls` shows of one terminal: its pane, and the sub-agents the app lists under it. */
+interface ListedTerminal { terminal?: unknown; pane?: unknown; sub_agents?: unknown }
+
+/** The orchestrator's pane and its docked children's panes, as the app lists them; nothing when the anchor has no pane or no child. */
+export function stackPanes(listing: unknown, anchorTerminal: string): { main: string; agents: string[] } | undefined {
+	if (!listing || typeof listing !== "object") return undefined;
+	const spaces = (listing as { spaces?: unknown }).spaces;
+	if (!Array.isArray(spaces)) return undefined;
+	for (const space of spaces) {
+		const tabs = (space as { tabs?: unknown })?.tabs;
+		if (!Array.isArray(tabs)) continue;
+		for (const tab of tabs) {
+			const terminals = (tab as { terminals?: unknown })?.terminals;
+			if (!Array.isArray(terminals)) continue;
+			const listed = terminals.filter((term): term is ListedTerminal => Boolean(term) && typeof term === "object");
+			const main = listed.find((term) => term.terminal === anchorTerminal);
+			if (!main || typeof main.pane !== "string" || !Array.isArray(main.sub_agents)) continue;
+			const byTerminal = new Map(listed.map((term) => [term.terminal, term]));
+			const agents = main.sub_agents.flatMap((id) => { const pane = byTerminal.get(id)?.pane; return typeof pane === "string" ? [pane] : []; });
+			return agents.length ? { main: main.pane, agents } : undefined;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Best-effort, after a stack dock or a child's close: the app's "managed" shape — the orchestrator's pane at
+ * `dockMainPercent` (default 50), its children's column split evenly. The app refuses a tab that holds any other pane, and its
+ * view of a just-closed pane lags, so this is retried briefly and never reported as a failure of the dock.
+ */
+export async function balanceStack(anchor: { terminal: string }, deps: DockDeps = {}): Promise<boolean> {
+	const env = deps.env ?? process.env;
+	const run = deps.run ?? runBoundedCommand;
+	const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+	for (let attempt = 0; attempt < 4; attempt++) {
+		if (attempt > 0) await sleep(250);
+		const listing = appReply(await run("herdr-app", ["ls"], { env, timeout: 10_000 }));
+		if (!listing.ok) return false;
+		const panes = stackPanes(listing.body, anchor.terminal);
+		if (!panes) return false;
+		if ((await appDo(run, env, "pane.size_managed", { main: panes.main, agents: panes.agents, direction: "right", main_percent: deps.mainPercent ?? DEFAULTS.dockMainPercent })).ok) return true;
+	}
+	return false;
 }
 
 /** The app's view of the core's terminals lags a new terminal by a moment; `terminal.keep` is idempotent, so a refused "no running terminal" is retried briefly. */
@@ -195,6 +253,8 @@ export interface DockDeps {
 	retry?: Partial<typeof DOCK_RETRY>;
 	/** The orchestrator's terminal; `stack` anchors its column to this pane. */
 	anchor?: { terminal: string };
+	/** The orchestrator's share of the tab once the column is sized evenly; the setting's value. */
+	mainPercent?: number;
 }
 
 export function isStackDock(place: HerdrCoreDockPlace): place is "stack" {
@@ -211,7 +271,7 @@ export async function dockHerdrCoreTerminal(terminalId: string, place: HerdrCore
 	if (isStackDock(place)) {
 		if (!deps.anchor) return { ok: false, error: 'dock: "stack" needs the orchestrator terminal to anchor to.' };
 		// Serialized: a sequence that focuses panes must not interleave with another.
-		const outcome = dockQueue.then(() => dockStack(terminalId, deps.anchor!, run, env, sleep, { attempts, intervalMs }));
+		const outcome = dockQueue.then(() => dockStack(terminalId, deps.anchor!, run, env, sleep, { attempts, intervalMs }, deps.mainPercent ?? DEFAULTS.dockMainPercent));
 		dockQueue = outcome.then(() => undefined, () => undefined);
 		return outcome;
 	}

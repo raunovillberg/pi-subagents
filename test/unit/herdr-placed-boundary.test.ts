@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ChildSessionLaunch } from "../../src/runs/shared/child-session.ts";
-import { serializeHerdrPiLaunch } from "../../src/runs/shared/herdr-placed-run.ts";
+import { paneAgentName, serializeHerdrPiLaunch } from "../../src/runs/shared/herdr-placed-run.ts";
 import { parsePlacedPiBoundary, parsePlacedTreeSlotRunId, placedFanoutChildRuntime, placedPiBoundaryOf } from "../../src/runs/shared/herdr-pi-boundary.ts";
 import { resolveRemoteHerdrResources } from "../../src/extension/herdr-pi-bridge.ts";
 import { CHILD_FANOUT_BOUNDARY_INSTRUCTIONS } from "../../src/runs/shared/subagent-prompt-runtime.ts";
@@ -128,5 +128,13 @@ describe("the pane's side of a placed fan-out child", () => {
 
 	it("tells every fan-out child that its own launches are headless", () => {
 		assert.match(CHILD_FANOUT_BOUNDARY_INSTRUCTIONS, /never set `machine`/u);
+	});
+
+	it("names the pane's agent in lower case, whatever the run id's case", () => {
+		// The last 20 characters of the run id, lower-cased: a run id with capitals would name an agent Herdr refuses.
+		assert.equal(paneAgentName("StackA_0123456789abcdef"), "pi-cka_0123456789abcdef");
+		assert.equal(paneAgentName("Milestone-M60_impl"), "pi-milestone-m60_impl");
+		assert.equal(paneAgentName("short"), "pi-short");
+		assert.match(paneAgentName("run_Fanout01"), /^pi-[a-z0-9_.-]+$/u);
 	});
 });
