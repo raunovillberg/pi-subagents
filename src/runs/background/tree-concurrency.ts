@@ -262,7 +262,9 @@ function validateDirectory(directory: string): string {
 function readTreeSlotClaim(directory: string, runId: string): TreeSlotClaim | undefined {
 	const parsed = readJson(claimPath(directory, runId));
 	return isRecord(parsed) && parsed.version === 1 && parsed.runId === runId && parseRecordedPid(parsed.launcher) && (parsed.state === "active" || parsed.state === "yielded")
-		&& (parsed.holder === undefined || parseRecordedPid(parsed.holder) !== undefined) && (parsed.unknownSince === undefined || Number.isFinite(parsed.unknownSince))
+		&& (parsed.holder === undefined || parseRecordedPid(parsed.holder) !== undefined)
+		&& (!isRecord(parsed.holder) || parsed.holder.startedAt === undefined || typeof parsed.holder.startedAt === "string")
+		&& (parsed.unknownSince === undefined || Number.isFinite(parsed.unknownSince))
 		? (parsed as unknown as TreeSlotClaim) : undefined;
 }
 
@@ -302,12 +304,13 @@ function listTickets(directory: string): Ticket[] {
 	return tickets.sort((a, b) => a.sequence - b.sequence || a.ticketId.localeCompare(b.ticketId));
 }
 
-function enqueueTicket(directory: string, input: { runId: string; purpose: Ticket["purpose"] }): Ticket {
+function enqueueTicket(directory: string, input: { runId: string; purpose: Ticket["purpose"] }, startKeys: Map<number, string> | undefined): Ticket {
 	const sequenceFile = path.join(directory, "sequence.json");
 	const parsed = readJson(sequenceFile);
 	const sequence = (isRecord(parsed) && typeof parsed.sequence === "number" && Number.isFinite(parsed.sequence) ? parsed.sequence : 0) + 1;
 	writeFileAtomic(sequenceFile, { sequence });
-	const ticket: Ticket = { version: 1, ticketId: randomUUID(), sequence, runId: input.runId, purpose: input.purpose, enqueuedAt: Date.now(), waiter: currentTreeProcessIdentity() };
+	const startedAt = startKeys?.get(process.pid);
+	const ticket: Ticket = { version: 1, ticketId: randomUUID(), sequence, runId: input.runId, purpose: input.purpose, enqueuedAt: Date.now(), waiter: { ...currentRecordedPid(), ...(startedAt ? { startedAt } : {}) } };
 	writeFileAtomic(path.join(ticketsDir(directory), `${ticket.ticketId}.json`), ticket);
 	return ticket;
 }
@@ -451,9 +454,9 @@ function samePidNamespace(identity: RecordedPid): boolean {
 	return identity.pidNamespaceScope === here;
 }
 
-/** The current process as a holder identity. */
-export function currentTreeProcessIdentity(): TreeProcessIdentity {
-	const startedAt = processStartKeys([process.pid])?.get(process.pid);
+/** The current process as a holder identity; `startKeys`, when given, is a `ps` answer that already includes this pid. */
+export function currentTreeProcessIdentity(startKeys: Map<number, string> | undefined = processStartKeys([process.pid])): TreeProcessIdentity {
+	const startedAt = startKeys?.get(process.pid);
 	return { ...currentRecordedPid(), ...(startedAt ? { startedAt } : {}) };
 }
 
@@ -485,12 +488,13 @@ function claimLiveness(claim: TreeSlotClaim, startKeys: Map<number, string> | un
  * Under the lock: drops dead claims and tickets, and claims whose liveness stayed unknown for a day. "Stays
  * unknown" is timed from the first observation, recorded on the claim — one failed `ps` reclaims nothing.
  */
-function reclaim(directory: string): void {
+function reclaim(directory: string): Map<number, string> | undefined {
 	const claims = listClaims(directory);
 	const tickets = listTickets(directory);
-	if (!claims.length && !tickets.length) return;
-	const asked = [...claims.map((claim) => claim.holder), ...tickets.map((ticket) => ticket.waiter)].filter((identity): identity is TreeProcessIdentity => !!identity?.startedAt);
-	const startKeys = asked.length ? processStartKeys(asked.map((identity) => identity.pid)) : new Map<number, string>();
+	if (!claims.length && !tickets.length) return undefined;
+	// This process' own pid rides along: the ticket or attach written under the same hold needs no second `ps`.
+	const asked = [process.pid, ...claims.map((claim) => claim.holder), ...tickets.map((ticket) => ticket.waiter)].filter((identity): identity is number | TreeProcessIdentity => typeof identity === "number" || !!identity?.startedAt);
+	const startKeys = asked.length ? processStartKeys(asked.map((identity) => (typeof identity === "number" ? identity : identity.pid))) : undefined;
 	const now = Date.now();
 	for (const claim of claims) {
 		const liveness = claimLiveness(claim, startKeys);
@@ -517,6 +521,7 @@ function reclaim(directory: string): void {
 		const liveness = judgeTreeProcessLiveness(ticket.waiter, startKeys);
 		if (liveness === "dead" || (liveness === "unknown" && now - ticket.enqueuedAt > UNKNOWN_LIVENESS_MAX_AGE_MS)) removeTicket(directory, ticket.ticketId);
 	}
+	return startKeys;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -586,11 +591,11 @@ function createHandle(descriptor: TreeConcurrencyDescriptor, runId: string): Tre
 			// waiting its turn, and attaches on a later pass — never a run left uncounted for life.
 			for (;;) {
 				const attached = await withLock(directory, () => {
-					reclaim(directory);
+					const startKeys = reclaim(directory);
 					const claim = self();
 					if (!claim) return false;
 					// The state is kept: a revived run that was yielded stays yielded and takes its turn at turn_start.
-					writeFileAtomic(claimPath(directory, runId), { ...claim, kind, holder: currentTreeProcessIdentity(), updatedAt: Date.now(), generation: claim.generation + 1 });
+					writeFileAtomic(claimPath(directory, runId), { ...claim, kind, holder: currentTreeProcessIdentity(startKeys), updatedAt: Date.now(), generation: claim.generation + 1 });
 					removeTicketsOfRun(directory, runId);
 					return true;
 				}, lifetime.signal);
@@ -653,12 +658,12 @@ async function resumeHandle(target: ResumeTarget, options: { kind?: TreeSlotKind
 	try {
 		for (;;) {
 			const outcome = await withLock(directory, () => {
-				reclaim(directory);
+				const startKeys = reclaim(directory);
 				const claim = readTreeSlotClaim(directory, runId);
 				if (claim?.state === "active") return "active";
 				// A ticket of this run removed by another handle, or swept, is re-enqueued: a waiter never polls a ghost.
 				if (ticket && !fs.existsSync(path.join(ticketsDir(directory), `${ticket.ticketId}.json`))) ticket = undefined;
-				if (!ticket) ticket = enqueueTicket(directory, { runId, purpose: claim ? "resume" : "start" });
+				if (!ticket) ticket = enqueueTicket(directory, { runId, purpose: claim ? "resume" : "start" }, startKeys);
 				const head = listTickets(directory)[0];
 				if (head?.ticketId !== ticket.ticketId) return "waiting";
 				if (activeCount(directory) >= readPoolFile(directory).limit) return "waiting";
