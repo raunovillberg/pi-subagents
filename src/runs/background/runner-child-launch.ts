@@ -16,6 +16,7 @@ export interface RunnerChildLaunchContext {
 	orchestratorIntercomTarget?: string;
 	nestedRoute?: BuildInProcessChildLaunchInput["nestedRoute"];
 	runFanoutBudget?: BuildInProcessChildLaunchInput["runFanoutBudget"];
+	treeConcurrency?: BuildInProcessChildLaunchInput["treeConcurrency"];
 	capabilityCeiling?: BuildInProcessChildLaunchInput["capabilityCeiling"];
 	inheritedChildRuntime?: InheritedChildRuntime;
 	projectTrusted?: boolean;
@@ -77,6 +78,7 @@ export function buildRunnerChildLaunch(step: RunnerSubagentStep, ctx: RunnerChil
 			...ctx.runFanoutBudget,
 			...(step.runFanoutPath ? { parentPath: `${ctx.runFanoutBudget.parentPath ? `${ctx.runFanoutBudget.parentPath}/` : ""}${step.runFanoutPath}` } : {}),
 		} : undefined,
+		treeConcurrency: ctx.treeConcurrency,
 		structuredOutput: attempt.structuredOutput,
 		toolBudget: step.toolBudget,
 		permissionRules: step.permissionRules,

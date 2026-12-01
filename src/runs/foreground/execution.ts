@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { acquireTreeSlot, treeSlotHandle, validateTreeConcurrencyDescriptor, yieldTreeSlotWhileBlocked, type TreeSlotHandle } from "../background/tree-concurrency.ts";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { discoverAgents, formatUnknownAgentError, unknownAgentDiagnosticContext, type AgentConfig } from "../../agents/agents.ts";
@@ -431,6 +432,7 @@ async function runSingleAttempt(
 		childIndex: options.index ?? 0,
 		nestedRoute: options.nestedRoute,
 		runFanoutBudget: options.runFanoutBudget,
+		treeConcurrency: options.treeConcurrency,
 		parentSessionId: options.parentSessionId,
 		parentSessionFile: options.parentSessionFile,
 		forkCacheKey: options.context === "fork" ? deriveForkPromptCacheKey(options.parentSessionId) : undefined,
@@ -2195,6 +2197,29 @@ export async function runSync(
 	task: string,
 	options: RunSyncOptions,
 ): Promise<SingleResult> {
+	// Tree concurrency: the child claims a slot of its own; the run blocking on it yields its own meanwhile.
+	const treeSlot = options.treeConcurrency && options.runId
+		? await acquireTreeSlot(validateTreeConcurrencyDescriptor(options.treeConcurrency), { runId: options.runId, kind: "foreground", signal: options.signal })
+		: undefined;
+	const parentSlot = options.childRuntime?.treeConcurrency && options.childRuntime.runId
+		? treeSlotHandle(validateTreeConcurrencyDescriptor(options.childRuntime.treeConcurrency), options.childRuntime.runId)
+		: undefined;
+	const releaseParent = parentSlot && treeSlot ? yieldTreeSlotWhileBlocked(parentSlot) : undefined;
+	try {
+		return await runSyncBody(runtimeCwd, agents, agentName, task, options, treeSlot);
+	} finally {
+		releaseParent?.();
+	}
+}
+
+async function runSyncBody(
+	runtimeCwd: string,
+	agents: AgentConfig[],
+	agentName: string,
+	task: string,
+	options: RunSyncOptions,
+	treeSlot?: TreeSlotHandle,
+): Promise<SingleResult> {
 	// Capture the strict contract before consumer-owned objects can be mutated
 	// after a detached receipt is published.
 	const strictContract = isAgentContract(options.agentContract);
@@ -2240,6 +2265,8 @@ export async function runSync(
 			});
 		},
 	});
+	// The claim dies with the run, also when a detached receipt returned early.
+	completion.finally(() => treeSlot?.release()).catch(() => undefined);
 
 	const authoritativeCompletion = completion.catch((error: unknown) => {
 		if (!publishedReceipt || !detachedReason) throw error;

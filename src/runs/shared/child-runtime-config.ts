@@ -1,4 +1,5 @@
 import type { JsonSchemaObject, ResolvedToolBudget, RunFanoutBudgetDescriptor, SubagentState } from "../../shared/types.ts";
+import type { TreeConcurrencyDescriptor } from "../background/tree-concurrency.ts";
 import type { ThinkingLevel } from "../../shared/model-info.ts";
 import type { NestedPathEntry } from "./nested-path.ts";
 import type { PermissionRules } from "./permissions.ts";
@@ -80,6 +81,8 @@ export interface ChildRuntimeConfig {
 	nestedRoute?: ChildNestedRoute;
 	nestedParent?: ChildNestedParent;
 	runFanoutBudget?: RunFanoutBudgetDescriptor;
+	/** The tree-wide concurrency pool every run of this tree draws its slot from; inherited unchanged. */
+	treeConcurrency?: TreeConcurrencyDescriptor;
 	/** Nesting depth of this child (1 for a top-level parent's child). */
 	depth: number;
 	maxDepth?: number;

@@ -8,6 +8,7 @@
  * `createAgentSession` from a pi package module.
  */
 import * as fs from "node:fs";
+import type { TreeConcurrencyDescriptor } from "../background/tree-concurrency.ts";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -66,7 +67,7 @@ export interface ChildSessionLaunch {
 	/** Process-local provider source owned by the invoking foreground parent. */
 	parentProviderRegistry?: ParentProviderRegistry;
 	/** Logical names resolved only by the remote ambient package, plus the parent's acceptance instructions, which no remote file holds. */
-	remoteResources?: { agent: string; skills?: string[]; toolCeiling?: string[]; reads?: string[] | false; acceptancePrompt?: string };
+	remoteResources?: { agent: string; skills?: string[]; toolCeiling?: string[]; reads?: string[] | false; acceptancePrompt?: string; treeConcurrency?: TreeConcurrencyDescriptor };
 	storage: ChildSessionStorage;
 	/** The launching session's file, recorded as the new child session's `parentSession` header like Pi's forks. */
 	parentSessionFile?: string;

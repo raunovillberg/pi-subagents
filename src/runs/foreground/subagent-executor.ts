@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { openTreeConcurrencyPool, readSettingsTreeConcurrencyLimit, resolveTreeConcurrencyLimit, type TreeConcurrencyDescriptor } from "../background/tree-concurrency.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -495,6 +496,12 @@ function inheritedNestedParentAddress(deps: Pick<ExecutorDeps, "childRuntime">):
 	return inheritedNestedParentAddressOf(deps.childRuntime);
 }
 
+/** The tree's pool for a foreground launch: a nested child inherits it; a top-level session opens its own pool. */
+function resolveTreeConcurrencyDescriptor(deps: Pick<ExecutorDeps, "childRuntime" | "config" | "state">, cwd: string): TreeConcurrencyDescriptor | undefined {
+	if (deps.childRuntime?.treeConcurrency) return deps.childRuntime.treeConcurrency;
+	const limit = readSettingsTreeConcurrencyLimit(cwd) ?? resolveTreeConcurrencyLimit(deps.config.treeConcurrencyLimit);
+	return limit ? openTreeConcurrencyPool(deps.state.currentSessionId ?? "session", limit) : undefined;
+}
 function inheritedRunFanoutBudget(deps: Pick<ExecutorDeps, "childRuntime">): RunFanoutBudgetDescriptor | undefined {
 	return deps.childRuntime?.runFanoutBudget;
 }
@@ -1493,6 +1500,8 @@ function appendStepToAsyncChain(input: {
 		interactive: input.ctx.hasUI,
 		permissions: input.deps.config.permissions,
 		childRuntime: input.deps.childRuntime,
+
+		treeConcurrencyLimit: input.deps.config.treeConcurrencyLimit,
 	});
 	// Appended steps run inside the already-running runner, so they must use its launcher (or none).
 	// Checked before building, which can write progress files. A mix is refused by the builder.
@@ -1966,6 +1975,8 @@ async function resumeExternalJobFollowUp(input: {
 			interactive: input.ctx.hasUI,
 			permissions: input.deps.config.permissions,
 			childRuntime: input.deps.childRuntime,
+
+			treeConcurrencyLimit: input.deps.config.treeConcurrencyLimit,
 			projectTrusted: sessionProjectTrust(input.ctx),
 		}),
 		cwd: input.effectiveCwd,
@@ -2273,6 +2284,8 @@ async function resumeAsyncRun(input: {
 				interactive: input.ctx.hasUI,
 		permissions: input.deps.config.permissions,
 		childRuntime: input.deps.childRuntime,
+
+		treeConcurrencyLimit: input.deps.config.treeConcurrencyLimit,
 		projectTrusted: sessionProjectTrust(input.ctx),
 			}),
 			availableModels,
@@ -2425,6 +2438,8 @@ async function resumeAsyncRun(input: {
 			interactive: input.ctx.hasUI,
 		permissions: input.deps.config.permissions,
 		childRuntime: input.deps.childRuntime,
+
+		treeConcurrencyLimit: input.deps.config.treeConcurrencyLimit,
 		projectTrusted: sessionProjectTrust(input.ctx),
 		}),
 		cwd: effectiveCwd,
@@ -3707,6 +3722,8 @@ async function runAsyncPath(data: ExecutionContextData, deps: ExecutorDeps): Pro
 		interactive: ctx.hasUI,
 		permissions: deps.config.permissions,
 		childRuntime: deps.childRuntime,
+
+		treeConcurrencyLimit: deps.config.treeConcurrencyLimit,
 		projectTrusted: sessionProjectTrust(ctx),
 	});
 	const availableModels: ModelInfo[] = ctx.modelRegistry.getAvailable().map(toModelInfo);
@@ -4512,7 +4529,9 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			parentWorkflowRunId: params.workflowParentRunId ?? foregroundControl?.parentWorkflowRunId,
 		});
 		emitForegroundLifecycle(deps.pi, { ...lifecycleBase, status: "started" });
+		const treeConcurrency = resolveTreeConcurrencyDescriptor(deps, ctx.cwd);
 		const launched = await runSync(ctx.cwd, agents, params.agent!, task, compactOptional<Parameters<typeof runSync>[4]>({
+			treeConcurrency,
 			machine: foregroundMachine,
 			parentProviderRegistry: ctx.modelRegistry,
 			projectTrusted: sessionProjectTrust(ctx),
@@ -4523,6 +4542,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			parentSessionFile: ctx.sessionManager.getSessionFile() ?? undefined,
 			requiredExtensions,
 			childRuntime: deps.childRuntime,
+
 			onChildSession: (controls) => {
 				childSessionControls = controls;
 				if (pendingRuntimeStop) controls.stop(pendingRuntimeStop);

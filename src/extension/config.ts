@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { resolveTreeConcurrencyLimit } from "../runs/background/tree-concurrency.ts";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Key } from "@earendil-works/pi-tui";
@@ -215,6 +216,7 @@ function validateConfig(config: Record<string, unknown>): void {
 			|| config.globalConcurrencyLimit < 1)) {
 		throw new Error("config.globalConcurrencyLimit must be a positive integer");
 	}
+	resolveTreeConcurrencyLimit(config.treeConcurrencyLimit);
 	if (config.resultScanLogging !== undefined && config.resultScanLogging !== "all" && config.resultScanLogging !== "activity" && config.resultScanLogging !== "off") {
 		throw new Error('config.resultScanLogging must be "all", "activity", or "off"');
 	}

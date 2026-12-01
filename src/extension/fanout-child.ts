@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { TreeSlotAbortedError, treeSlotHandle, validateTreeConcurrencyDescriptor, yieldTreeSlotWhileBlocked } from "../runs/background/tree-concurrency.ts";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -211,14 +212,39 @@ export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, c
 	});
 
 	const disabledFeatures = resolveDisabledFeatureSurface(config);
+	// Tree concurrency: this run's own claim, yielded while it is idle or blocked on a nested launch.
+	const slot = childConfig.treeConcurrency && childConfig.runId ? treeSlotHandle(validateTreeConcurrencyDescriptor(childConfig.treeConcurrency), childConfig.runId) : undefined;
 	const { tool } = createGuidedSubagentTool(pi, {
 		guide: async (ctx) => buildGuide(discoverAgents(ctx.cwd, "both", ctx.model?.provider).agents, { canLaunch: true, child: true, disabled: disabledFeatures }),
 		flatten: (params) => flattenSubagentToolOptions(params, disabledFeatures),
 		authorityPolicy: config.authorityPolicy,
-		run: (id, request, _nested, signal, onUpdate, ctx) => executor.executePublic(id, request, signal ?? new AbortController().signal, onUpdate, ctx),
+		// A nested launch blocks this run on the root's admission: it yields its slot for the call and takes it back after.
+		run: async (id, request, _nested, signal, onUpdate, ctx) => {
+			if (!slot) return executor.executePublic(id, request, signal ?? new AbortController().signal, onUpdate, ctx);
+			const release = yieldTreeSlotWhileBlocked(slot);
+			try {
+				return await executor.executePublic(id, request, signal ?? new AbortController().signal, onUpdate, ctx);
+			} finally {
+				release();
+			}
+		},
 		notes: (request, result) => callNotes(request, result, { child: true }),
 	});
 	pi.registerTool(tool);
+	// Tree concurrency: a run that has settled its turn is idle, not spending; it yields its slot there, and
+	// around a nested launch, and takes it back, waiting its FIFO turn, before each model request (
+	if (slot) {
+		pi.on("agent_settled", async () => {
+			slot.yield();
+		});
+		pi.on("turn_start", async (_event, ctx) => {
+			try {
+				await slot.resume({ kind: "runner", signal: ctx.signal });
+			} catch (error) {
+				if (!(error instanceof TreeSlotAbortedError)) throw error;
+			}
+		});
+	}
 	const bridgeSweeper = createChildExternalJobBridgeSweeper();
 	const unsubscribeBridgeStarted = pi.events.on(SUBAGENT_ASYNC_STARTED_EVENT, (payload: unknown) => {
 		const info = payload as AsyncStartedEvent;

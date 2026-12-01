@@ -70,6 +70,7 @@ import { inheritedNestedParentAddressOf, inheritedNestedRouteOf, nestedResultsPa
 import { SUBAGENT_PARENT_SESSION_ENV, type ChildRuntimeConfig } from "../shared/child-runtime-config.ts";
 import { childSessionFactoryModule } from "../shared/child-session.ts";
 import { inheritedChildRuntime } from "../shared/child-launch.ts";
+import { acquireTreeSlot, formatTreeConcurrency, openTreeConcurrencyPool, readSettingsTreeConcurrencyLimit, resolveTreeConcurrencyLimit, treeConcurrencySnapshot, validateTreeConcurrencyDescriptor, type TreeConcurrencyDescriptor, type TreeSlotHandle } from "./tree-concurrency.ts";
 import { resultFilePath } from "./result-files.ts";
 import { updateActiveRunIndex } from "./active-run-index.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
@@ -191,6 +192,8 @@ interface AsyncExecutionContext {
 	childRuntime?: ChildRuntimeConfig;
 	/** The launching session's project trust; undefined when the host has no trust concept. */
 	projectTrusted?: boolean;
+	/** The launcher's `treeConcurrencyLimit`; a nested launcher inherits its tree's pool instead. */
+	treeConcurrencyLimit?: number;
 	/** The parent's model registry, read at launch to name a provider an extension registered there. */
 	parentProviderRegistry?: Pick<ParentProviderRegistry, "getRegisteredProviderIds">;
 }
@@ -200,6 +203,50 @@ interface AsyncExecutionContext {
  * registered its model's provider, and still resolves the model when a built-in provider
  * has the same id. Name that provider so a failed run can say so.
  */
+/** The tree's pool: a nested launcher inherits it; a top-level one opens its session's pool when the limit is configured. */
+function resolveTreeConcurrency(ctx: AsyncExecutionContext): TreeConcurrencyDescriptor | undefined {
+	if (ctx.childRuntime?.treeConcurrency) return validateTreeConcurrencyDescriptor(ctx.childRuntime.treeConcurrency);
+	const limit = readSettingsTreeConcurrencyLimit(ctx.cwd) ?? resolveTreeConcurrencyLimit(ctx.treeConcurrencyLimit);
+	return limit ? openTreeConcurrencyPool(ctx.currentSessionId, limit) : undefined;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+	return !!value && typeof (value as { then?: unknown }).then === "function";
+}
+
+/**
+ * Claims the run's tree slot before the launch when the tree has a limit, waiting its FIFO turn, and frees it
+ * again when the launch reports an error. The run keeps the slot otherwise: the runner attaches to it, and it
+ * dies with the run.
+ */
+function withTreeSlot<P extends { ctx: AsyncExecutionContext; machine?: string; treeSlot?: TreeSlotHandle }>(
+	id: string,
+	params: P,
+	start: (id: string, params: P) => AsyncExecutionResult | Promise<AsyncExecutionResult>,
+): AsyncExecutionResult | Promise<AsyncExecutionResult> {
+	const descriptor = resolveTreeConcurrency(params.ctx);
+	if (!descriptor) return start(id, params);
+	return acquireTreeSlot(descriptor, { runId: id, kind: params.machine ? "placed" : "runner" }).then((treeSlot) => {
+		const result = start(id, { ...params, treeSlot });
+		// An error frees the slot; a start reports the tree's state so the caller sees the queue it queued in.
+		const settle = (settled: AsyncExecutionResult): AsyncExecutionResult => {
+			if (settled.isError) {
+				treeSlot.release();
+				return settled;
+			}
+			const snapshot = treeConcurrencySnapshot(descriptor);
+			const waited = treeSlot.queuedMs() ?? 0;
+			const line = `${formatTreeConcurrency(snapshot)}${waited >= 1_000 ? ` · waited ${Math.round(waited / 1_000)}s for a slot` : ""}`;
+			return {
+				...settled,
+				details: { ...settled.details, treeConcurrency: { ...snapshot, admissionWaitMs: waited } },
+				content: settled.content.map((item, index) => index === 0 && item.type === "text" ? { ...item, text: `${line}\n${item.text}` } : item),
+			};
+		};
+		return isPromiseLike(result) ? result.then(settle) : settle(result);
+	});
+}
+
 function parentExtensionProviderForChild(ctx: AsyncExecutionContext, disableAmbientExtensions: boolean, model: string | undefined, availableModels: AvailableModelInfo[] | undefined, preferredProvider: string | undefined): string | undefined {
 	if (!disableAmbientExtensions || !ctx.parentProviderRegistry) return undefined;
 	const provider = findModelInfo(model, availableModels, preferredProvider)?.provider;
@@ -270,6 +317,8 @@ interface AsyncChainParams {
 	lane?: WorkflowLaneMetadata;
 	activeAsyncCapacity?: ActiveAsyncCapacityHandle;
 	configTimeoutMs?: number;
+	/** The tree concurrency slot claimed for this run by `withTreeSlot`; released here when the start fails. */
+	treeSlot?: TreeSlotHandle;
 }
 
 interface AsyncSingleParams {
@@ -354,6 +403,7 @@ interface AsyncSingleParams {
 	lane?: WorkflowLaneMetadata;
 	workflowAwaitAsync?: boolean;
 	activeAsyncCapacity?: ActiveAsyncCapacityHandle;
+	treeSlot?: TreeSlotHandle;
 	externalJobFollowUp?: {
 		sourceRunId: string;
 		sourceStepIndex: number;
@@ -1506,6 +1556,13 @@ export function executeAsyncChain(
 	id: string,
 	params: AsyncChainParams,
 ): AsyncExecutionResult | Promise<AsyncExecutionResult> {
+	return withTreeSlot(id, params, startAsyncChain);
+}
+
+function startAsyncChain(
+	id: string,
+	params: AsyncChainParams,
+): AsyncExecutionResult | Promise<AsyncExecutionResult> {
 	const {
 		chain,
 		agents,
@@ -1641,6 +1698,7 @@ export function executeAsyncChain(
 	const initialStatusAt = Date.now();
 	const initialCompletionOwnerId = ctx.completionOwnerId ?? currentCompletionOwnerId();
 	const completionOwnerProcess = currentRecordedPid();
+	const treeSlot = params.treeSlot;
 	try {
 		writeRetainedRequiredChildExtensions(asyncDir, params.requiredExtensions ?? ctx.childRuntime?.requiredExtensions ?? resolveRequiredChildExtensions(launchParentSessionId ?? undefined));
 	} catch (error) {
@@ -1688,6 +1746,7 @@ export function executeAsyncChain(
 				deadlineAt,
 				globalConcurrencyLimit: params.globalConcurrencyLimit,
 				runFanoutBudget,
+				treeConcurrency: treeSlot?.descriptor,
 				workflowGraph,
 				...(params.parentWorkflowRunId ? { parentWorkflowRunId: params.parentWorkflowRunId } : {}),
 				...(params.workflowKey ? { workflowKey: params.workflowKey } : {}),
@@ -1725,6 +1784,7 @@ export function executeAsyncChain(
 		);
 	} catch (error) {
 		params.activeAsyncCapacity?.rollback();
+		treeSlot?.release();
 		const message = error instanceof Error ? error.message : String(error);
 		return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': ${message}`);
 	}
@@ -1733,17 +1793,19 @@ export function executeAsyncChain(
 	const finishSpawnResult = (spawnResult: SpawnRunnerResult): AsyncExecutionResult => {
 	if (spawnResult.error) {
 		if (spawnResult.startupDidNotProceed) {
-			if (!spawnResult.runnerProcessInstanceId || params.activeAsyncCapacity?.rollbackBeforeRunnerProceed(spawnResult.runnerProcessInstanceId) !== true) params.activeAsyncCapacity?.rollback();
+			if (!spawnResult.runnerProcessInstanceId || params.activeAsyncCapacity?.rollbackBeforeRunnerProceed(spawnResult.runnerProcessInstanceId) !== true) { params.activeAsyncCapacity?.rollback(); treeSlot?.release(); }
 		}
-		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) params.activeAsyncCapacity?.rollback();
-		else params.activeAsyncCapacity?.markStarted(spawnResult.runnerProcessInstanceId);
+		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) { params.activeAsyncCapacity?.rollback(); treeSlot?.release(); }
+		else { params.activeAsyncCapacity?.markStarted(spawnResult.runnerProcessInstanceId); treeSlot?.release(); }
 		return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': ${spawnResult.error}`);
 	}
 	if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) {
 		params.activeAsyncCapacity?.rollback();
+		treeSlot?.release();
 		return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': runner identity unavailable`);
 	}
 	if (spawnResult.pid) {
+		if (treeSlot && !params.machine) treeSlot.markStarted(spawnResult.pid);
 		const eventFirstStep = eventChain[0];
 		if (!eventFirstStep) {
 			return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': event chain has no steps`);
@@ -1862,6 +1924,13 @@ export function workflowAwaitedAsyncResultPath(asyncDir: string): string {
 }
 
 export function executeAsyncSingle(
+	id: string,
+	params: AsyncSingleParams,
+): AsyncExecutionResult | Promise<AsyncExecutionResult> {
+	return withTreeSlot(id, params, startAsyncSingle);
+}
+
+function startAsyncSingle(
 	id: string,
 	params: AsyncSingleParams,
 ): AsyncExecutionResult | Promise<AsyncExecutionResult> {
@@ -2245,6 +2314,7 @@ export function executeAsyncSingle(
 	const initialCompletionOwnerId = ctx.completionOwnerId ?? currentCompletionOwnerId();
 	const completionOwnerProcess = currentRecordedPid();
 	const launchParentSessionId = ctx.parentSessionId ?? ctx.currentSessionId;
+	const treeSlot = params.treeSlot;
 	try {
 		spawnResultOrPromise = spawnRunner(
 			{
@@ -2352,6 +2422,7 @@ export function executeAsyncSingle(
 				launchContractDigest,
 				launchResolvedExtensions,
 				runFanoutBudget,
+				treeConcurrency: treeSlot?.descriptor,
 				...(params.parentWorkflowRunId ? { parentWorkflowRunId: params.parentWorkflowRunId } : {}),
 				...(params.workflowKey ? { workflowKey: params.workflowKey } : {}),
 				...(lane ? { lane } : {}),
@@ -2392,23 +2463,26 @@ export function executeAsyncSingle(
 		);
 	} catch (error) {
 		params.activeAsyncCapacity?.rollback();
+		treeSlot?.release();
 		const message = error instanceof Error ? error.message : String(error);
 		return formatAsyncStartError("single", `Failed to start async run '${id}': ${message}`);
 	}
 	const finishSpawnResult = (spawnResult: SpawnRunnerResult): AsyncExecutionResult => {
 	if (spawnResult.error) {
 		if (spawnResult.startupDidNotProceed) {
-			if (!spawnResult.runnerProcessInstanceId || params.activeAsyncCapacity?.rollbackBeforeRunnerProceed(spawnResult.runnerProcessInstanceId) !== true) params.activeAsyncCapacity?.rollback();
+			if (!spawnResult.runnerProcessInstanceId || params.activeAsyncCapacity?.rollbackBeforeRunnerProceed(spawnResult.runnerProcessInstanceId) !== true) { params.activeAsyncCapacity?.rollback(); treeSlot?.release(); }
 		}
-		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) params.activeAsyncCapacity?.rollback();
-		else params.activeAsyncCapacity?.markStarted(spawnResult.runnerProcessInstanceId);
+		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) { params.activeAsyncCapacity?.rollback(); treeSlot?.release(); }
+		else { params.activeAsyncCapacity?.markStarted(spawnResult.runnerProcessInstanceId); treeSlot?.release(); }
 		return formatAsyncStartError("single", `Failed to start async run '${id}': ${spawnResult.error}`);
 	}
 	if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) {
 		params.activeAsyncCapacity?.rollback();
+		treeSlot?.release();
 		return formatAsyncStartError("single", `Failed to start async run '${id}': runner identity unavailable`);
 	}
 	if (spawnResult.pid) {
+		if (treeSlot && !params.machine) treeSlot.markStarted(spawnResult.pid);
 		if (inheritedNestedRoute && nestedAddress) {
 			const now = Date.now();
 			try {

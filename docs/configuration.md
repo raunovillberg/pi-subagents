@@ -476,6 +476,16 @@ Caps simultaneously running children inside one run, including durable legacy mu
 
 Top-level workflow calls (inline, file-backed, or named) may set a positive safe-integer `globalConcurrencyLimit` to override this value for that workflow. The override is workflow-only and is not forwarded to child calls.
 
+## `treeConcurrencyLimit`
+
+```json
+{ "subagents": { "treeConcurrencyLimit": 3 } }
+```
+
+A hard cap on the runs of one delegation tree that are **actively spending quota at the same time** — children, grandchildren, headless runners and placed panes alike, counted across every Pi process on the machine, where `globalConcurrencyLimit` only counts inside one run. A launch beyond the cap does not fail: it waits in FIFO order until a slot frees. A run that is not spending — idle after its turn, or blocked on a foreground child — **yields** its slot and takes it back, waiting its turn, before its next turn; leaf runs always finish, so any limit ≥ 1 is deadlock-free. The limit travels with the tree: every child inherits the pool its root session opened, and a nested child's own children draw from the same cap.
+
+Slots are claims on disk (under the package's temp root, one pool per root session), held by the run's process and reclaimed deterministically by process identity (pid, boot id and start time), so a killed runner or a closed pane never leaks a slot and a reused pid never inherits one. The async start reply and its `details.treeConcurrency` carry the pool's state (`Tree: 2/3 active · 1 waiting on children`). `0` or omitted disables it. The value must be a positive integer; an invalid value is an error. It is read from `subagents.treeConcurrencyLimit` in a project's `.pi/settings.json` first, then the user's `~/.pi/agent/settings.json`, then `treeConcurrencyLimit` in `~/.pi/agent/extensions/subagent/config.json` — so one orchestrator project can cap its tree without capping every session's.
+
 ## `maxSubagentSpawnsPerSession`
 
 ```json

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import type { TreeConcurrencyDescriptor } from "./tree-concurrency.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -200,6 +201,8 @@ export interface SubagentRunConfig {
 	inheritedChildRuntime?: InheritedChildRuntime;
 	/** The launching session's project trust; undefined keeps Pi's default for hosts without trust. */
 	projectTrusted?: boolean;
+	/** The tree-wide concurrency pool this run draws its slot from and hands to its own children. */
+	treeConcurrency?: TreeConcurrencyDescriptor;
 	worktreeSetupHook?: string;
 	worktreeSetupHookTimeoutMs?: number;
 	worktreeBaseDir?: string;
@@ -679,6 +682,7 @@ interface SingleStepContext {
 	piPackageRoot?: string;
 	childSessions: ChildSessionFactory;
 	/** The launching executor's own child runtime; nested route, depth, and ceilings come from here. */
+	treeConcurrency?: TreeConcurrencyDescriptor;
 	inheritedChildRuntime?: InheritedChildRuntime;
 	projectTrusted?: boolean;
 	registerInterrupt?: (interrupt: (() => void) | undefined) => void;
@@ -3894,6 +3898,7 @@ export async function runSubagent(
 					piPackageRoot: config.piPackageRoot,
 					childSessions,
 					inheritedChildRuntime: config.inheritedChildRuntime,
+	treeConcurrency: config.treeConcurrency,
 					childIntercomTarget: config.childIntercomTargets?.[fi],
 					orchestratorIntercomTarget: config.controlIntercomTarget,
 					nestedRoute: config.nestedRoute,
@@ -4269,6 +4274,7 @@ export async function runSubagent(
 							piPackageRoot: config.piPackageRoot,
 							childSessions,
 							inheritedChildRuntime: config.inheritedChildRuntime,
+	treeConcurrency: config.treeConcurrency,
 							childIntercomTarget: config.childIntercomTargets?.[fi],
 							orchestratorIntercomTarget: config.controlIntercomTarget,
 							nestedRoute: config.nestedRoute,
@@ -4620,6 +4626,7 @@ export async function runSubagent(
 				piPackageRoot: config.piPackageRoot,
 				childSessions,
 				inheritedChildRuntime: config.inheritedChildRuntime,
+	treeConcurrency: config.treeConcurrency,
 				childIntercomTarget: config.childIntercomTargets?.[flatIndex],
 				orchestratorIntercomTarget: config.controlIntercomTarget,
 				nestedRoute: config.nestedRoute,

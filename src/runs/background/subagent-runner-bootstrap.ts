@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { attachOwnTreeSlot, validateTreeConcurrencyDescriptor, type TreeSlotHandle } from "./tree-concurrency.ts";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
@@ -119,6 +120,8 @@ export async function runConfiguredSubagent(rawConfig: unknown, options: RunnerB
 	let lease: ReturnType<typeof acquireSessionLease> | undefined;
 	let startupCommitted = config.revivalLease === undefined && config.launchBarrierToken === undefined;
 	let executionLoaded = false;
+	// This run's tree concurrency slot: claimed by its launcher, held by this process, freed when the run ends.
+	let treeSlot: TreeSlotHandle | undefined;
 	const startupPath = path.join(config.asyncDir, "runner-startup.json");
 	const startupAckPath = path.join(config.asyncDir, "runner-startup-ack.json");
 	const startupConfirmPath = path.join(config.asyncDir, "runner-startup-confirm.json");
@@ -129,9 +132,15 @@ export async function runConfiguredSubagent(rawConfig: unknown, options: RunnerB
 		} catch {
 			// Dead-owner leases are reclaimed on the next revival.
 		}
+		try {
+			treeSlot?.release();
+		} catch {
+			// A dead holder's claim is reclaimed by liveness.
+		}
 	};
 	process.once("exit", releaseOnExit);
 	try {
+		if (config.treeConcurrency) treeSlot = await attachOwnTreeSlot(validateTreeConcurrencyDescriptor(config.treeConcurrency), config.id, "runner");
 		if (config.launchBarrierToken) {
 			// Behind a launcher the parent only knows the wrapper's pid; report this runner's own identity first.
 			if (config.launcher) writeAtomicJson(startupPath, { state: "identified", token: config.launchBarrierToken, pid: process.pid, pidNamespaceScope: currentPidNamespaceScope() });
@@ -205,6 +214,11 @@ export async function runConfiguredSubagent(rawConfig: unknown, options: RunnerB
 		throw error;
 	} finally {
 		process.off("exit", releaseOnExit);
+		try {
+			treeSlot?.release();
+		} catch {
+			// A dead holder's claim is reclaimed by liveness.
+		}
 		if (lease) {
 			let acknowledged = false;
 			try {

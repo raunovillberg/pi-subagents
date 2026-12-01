@@ -1,4 +1,5 @@
 import * as os from "node:os";
+import type { TreeConcurrencyDescriptor, TreeConcurrencySnapshot } from "../runs/background/tree-concurrency.ts";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { SubagentDelegationProviderDiagnostics } from "../api/delegation.ts";
@@ -1528,6 +1529,8 @@ export interface Details {
 	totalCost?: CostSummary;
 	spawnBudget?: SpawnBudgetSnapshot;
 	runFanoutBudget?: RunFanoutBudgetSnapshot;
+	/** The tree-wide concurrency pool after a launch: how many runs are active, waiting on children, queued. */
+	treeConcurrency?: TreeConcurrencySnapshot & { admissionWaitMs?: number };
 	runFanoutRejection?: RunFanoutRejection;
 	activeAsyncCapacity?: ActiveAsyncCapacitySnapshot;
 	agentCapabilities?: AgentCapabilitiesSnapshot;
@@ -2649,6 +2652,8 @@ export interface RunSyncOptions {
 	maxSubagentDepth?: number;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	runFanoutBudget?: RunFanoutBudgetDescriptor;
+	/** The tree-wide concurrency pool this run draws its slot from and hands to its own children. */
+	treeConcurrency?: TreeConcurrencyDescriptor;
 	nestedRoute?: NestedRouteInfo;
 	/** Override the agent's default model (format: "provider/id" or just "id") */
 	modelOverride?: string;
@@ -2849,6 +2854,13 @@ export interface ExtensionConfig {
 	sessionSwitch?: SessionSwitchConfig;
 	/** Global cap on simultaneously-running subagent tasks within a single run. Defaults to 20. */
 	globalConcurrencyLimit?: number;
+	/**
+	 * Hard cap on the runs of a whole delegation tree that are actively spending quota at once —
+	 * children, grandchildren, headless runners and placed panes alike, across every Pi process
+	 * on the machine. Runs beyond it wait in FIFO order; a run blocked on its own children yields
+	 * its slot. Inherited by every child of the tree. 0 or omitted disables it.
+	 */
+	treeConcurrencyLimit?: number;
 	/**
 	 * Global default runtime deadline in milliseconds, used when neither the call
 	 * (`timeoutMs`/`maxRuntimeMs`) nor the selected agent provides a timeout. It applies
