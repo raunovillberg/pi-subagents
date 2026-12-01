@@ -8,13 +8,21 @@
  * waiting run. Admission runs under a mkdir lock (see run-fanout-budget.ts): dead claims and
  * tickets are reclaimed first, then the oldest ticket takes a slot while any is free. Liveness
  * is a recorded pid (pid + namespace + boot id, see stale-run-reconciler.ts) plus the process
- * start time from `ps -o lstart=` when the platform has it, so a killed runner or a closed pane
- * never leaks a slot and a reused pid never inherits one.
+ * start time, so a killed runner or a closed pane never leaks a slot and a reused pid never
+ * inherits one. The start time comes from ONE `LC_ALL=C ps -axo pid=,lstart=` per reclaim
+ * (never a locale-dependent or per-claim spawn), and a `ps` that fails reads "unknown", not dead.
  *
- * A run that is blocked on its own children yields its slot (state "yielded": held, not counted)
- * and resumes — waiting its FIFO turn — when it is about to run again. Leaf runs always finish,
- * so a slot always frees: no deadlock for any limit >= 1. Claim identity is the run id, so a
- * parent's acquire and the child's own attach meet on the same claim.
+ * Admission never rejects: the lock is awaited with backoff for as long as its owner lives, a
+ * ticket waits for capacity until it is promoted or aborted, and a waiter that throws or aborts
+ * takes its ticket with it — a ghost at the FIFO head would hold the whole tree. A run that is
+ * blocked on its own children yields its slot (state "yielded": held, not counted) and resumes —
+ * waiting its FIFO turn — at the `turn_start` before its next model request, never inside a tool
+ * call. Leaf runs always finish, so a slot always frees: no deadlock for any limit >= 1. Claim
+ * identity is the run id, so a parent's acquire and the child's own attach meet on one claim.
+ *
+ * Lock discipline: admission, attach and snapshots take the lock (async, unbounded); a run's
+ * own release, yield and markStarted are lock-free atomic rewrites of its claim file, so the
+ * paths that must never block — process exit, agent_settled, the spawn result — never do.
  */
 
 import { execFileSync } from "node:child_process";
@@ -22,7 +30,6 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { DEFAULT_FILE_SYSTEM_RETRY_DELAYS_MS, waitForFileSystemRetry } from "../../shared/file-system-retry.ts";
 import { getAgentDir, getProjectConfigDir } from "../../shared/utils.ts";
 import { TEMP_ROOT_DIR } from "../../shared/types.ts";
 import { currentRecordedPid } from "./boot-id.ts";
@@ -30,6 +37,8 @@ import { checkRecordedPidLiveness, type PidLiveness, type RecordedPid } from "./
 
 export const TREE_CONCURRENCY_ROOT = path.join(TEMP_ROOT_DIR, "tree-concurrency");
 export const DEFAULT_TREE_SLOT_POLL_MS = 200;
+/** A claim whose holder's liveness stays unknown (no `ps`, a pid in another namespace) this long is reclaimed. */
+export const UNKNOWN_LIVENESS_MAX_AGE_MS = 24 * 60 * 60_000;
 
 export interface TreeConcurrencyDescriptor {
 	version: 1;
@@ -92,18 +101,22 @@ export interface TreeConcurrencySnapshot {
 export interface TreeSlotHandle {
 	readonly descriptor: TreeConcurrencyDescriptor;
 	readonly runId: string;
-	/** Records the run's process as the holder, so the claim outlives the launcher and dies with the run. */
+	/** Records the run's process as the holder (lock-free), so the claim outlives the launcher and dies with the run. */
 	markStarted(pid: number): void;
-	/** From inside the run's process: become the holder (claiming first if the run has no claim). */
-	attachSelf(kind?: TreeSlotKind): void;
+	/**
+	 * From inside the run's process, under the lock: becomes the holder of the run's claim, keeping its
+	 * state — a yielded claim stays yielded and takes its turn at the next turn_start. Needs a claim.
+	 */
+	attachSelf(kind?: TreeSlotKind): Promise<void>;
+	/** Lock-free: removes the claim and any tickets of the run, and aborts an admission still waiting. */
 	release(): boolean;
-	/** Active -> yielded: the run waits on its children and stops counting against the limit. */
+	/** Active -> yielded, lock-free: the run waits on its children and stops counting against the limit. */
 	yield(): boolean;
-	/** The last admission's queue wait, when the run did wait for a slot. */
-	queuedMs(): number | undefined;
-	/** Yielded -> active, waiting for a free slot in FIFO order; a run without a claim acquires one. */
+	/** Yielded -> active, waiting for a free slot in FIFO order; a run without a claim acquires one. Never rejects for capacity. */
 	resume(options?: { kind?: TreeSlotKind; signal?: AbortSignal; pollMs?: number }): Promise<void>;
 	state(): "active" | "yielded" | "none";
+	/** The last admission's queue wait, when the run did wait for a slot. */
+	queuedMs(): number | undefined;
 }
 
 export class TreeSlotAbortedError extends Error {
@@ -119,12 +132,16 @@ export function resolveTreeConcurrencyLimit(value: unknown): number | undefined 
 	return value;
 }
 
+// ---------------------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------------------
+
 /**
  * `subagents.treeConcurrencyLimit` from Pi's settings: a project's `.pi/settings.json` beats the user's
- * `~/.pi/agent/settings.json`. (`config.json` is consulted by the callers after this.) An invalid value is an error.
+ * `~/.pi/agent/settings.json`. An explicit `0` is "found and off": callers must not fall through to config.json.
  */
-export function readSettingsTreeConcurrencyLimit(cwd: string | undefined): number | undefined {
-	if (typeof cwd !== "string" || !cwd) return undefined;
+export function readSettingsTreeConcurrencyLimit(cwd: string | undefined): { found: boolean; limit: number | undefined } {
+	if (typeof cwd !== "string" || !cwd) return { found: false, limit: undefined };
 	const userDir = getAgentDir();
 	const projectRoot = findProjectRootForSettings(cwd, (dir) => fs.existsSync(path.join(getProjectConfigDir(dir), "settings.json")));
 	const paths = [...new Set([path.join(getProjectConfigDir(projectRoot), "settings.json"), path.join(userDir, "settings.json")])];
@@ -137,9 +154,15 @@ export function readSettingsTreeConcurrencyLimit(cwd: string | undefined): numbe
 		}
 		const subagents = isRecord(parsed) ? parsed.subagents : undefined;
 		if (!isRecord(subagents) || subagents.treeConcurrencyLimit === undefined) continue;
-		return resolveTreeConcurrencyLimit(subagents.treeConcurrencyLimit);
+		return { found: true, limit: resolveTreeConcurrencyLimit(subagents.treeConcurrencyLimit) };
 	}
-	return undefined;
+	return { found: false, limit: undefined };
+}
+
+/** The effective limit for a launcher: settings (project, then user; an explicit 0 is off), else config.json. */
+export function resolveTreeConcurrencyLimitFor(cwd: string | undefined, configLimit: unknown): number | undefined {
+	const settings = readSettingsTreeConcurrencyLimit(cwd);
+	return settings.found ? settings.limit : resolveTreeConcurrencyLimit(configLimit);
 }
 
 function findProjectRootForSettings(cwd: string, has: (dir: string) => boolean): string {
@@ -152,9 +175,9 @@ function findProjectRootForSettings(cwd: string, has: (dir: string) => boolean):
 	}
 }
 
-function safeRootRunId(rootRunId: string): string {
-	return rootRunId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || randomUUID();
-}
+// ---------------------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------------------
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
@@ -168,13 +191,6 @@ function parseRecordedPid(value: unknown): RecordedPid | undefined {
 	return recorded;
 }
 
-function parseProcessIdentity(value: unknown): TreeProcessIdentity | undefined {
-	if (!isRecord(value)) return undefined;
-	const recorded = parseRecordedPid(value);
-	if (!recorded) return undefined;
-	return typeof value.startedAt === "string" && value.startedAt ? { ...recorded, startedAt: value.startedAt } : recorded;
-}
-
 function readJson(file: string): unknown {
 	try {
 		return JSON.parse(fs.readFileSync(file, "utf-8"));
@@ -183,8 +199,16 @@ function readJson(file: string): unknown {
 	}
 }
 
-function writeJson(file: string, value: unknown): void {
-	fs.writeFileSync(file, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+/** Write-then-rename: a reader sees the old or the new file, never a half-written one. */
+function writeFileAtomic(file: string, value: unknown): void {
+	const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+		fs.renameSync(tmp, file);
+	} catch (error) {
+		removeQuietly(tmp);
+		throw error;
+	}
 }
 
 function removeQuietly(target: string): void {
@@ -195,76 +219,20 @@ function removeQuietly(target: string): void {
 	}
 }
 
-// ---------------------------------------------------------------------------------------
-// Admission lock
-// ---------------------------------------------------------------------------------------
-
-const ADMISSION_LOCK_STALE_MS = 60_000;
-
-function admissionLockOwner(lockPath: string): RecordedPid | undefined {
-	const parsed = readJson(path.join(lockPath, "owner.json"));
-	return parseRecordedPid(parsed);
+function safeRootRunId(rootRunId: string): string {
+	return rootRunId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || randomUUID();
 }
-
-function admissionLockIsStale(lockPath: string): boolean {
-	const owner = admissionLockOwner(lockPath);
-	if (owner) {
-		const liveness = checkRecordedPidLiveness(owner);
-		if (liveness === "alive") return false;
-		if (liveness === "dead") return true;
-	}
-	try {
-		return Date.now() - fs.statSync(lockPath).mtimeMs > ADMISSION_LOCK_STALE_MS;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-		throw error;
-	}
-}
-
-function withAdmissionLock<T>(directory: string, operation: () => T): T {
-	const lockPath = path.join(directory, "admission.lock");
-	const token = randomUUID();
-	for (let attempt = 0; ; attempt++) {
-		try {
-			fs.mkdirSync(lockPath, { mode: 0o700 });
-			try {
-				writeJson(path.join(lockPath, "owner.json"), { ...currentRecordedPid(), token });
-			} catch (error) {
-				removeQuietly(lockPath);
-				throw error;
-			}
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			if (admissionLockIsStale(lockPath)) {
-				const stalePath = path.join(directory, `admission.stale-${randomUUID()}`);
-				try {
-					fs.renameSync(lockPath, stalePath);
-					removeQuietly(stalePath);
-					continue;
-				} catch (reclaimError) {
-					if ((reclaimError as NodeJS.ErrnoException).code !== "ENOENT") throw reclaimError;
-				}
-			}
-			const delay = DEFAULT_FILE_SYSTEM_RETRY_DELAYS_MS[attempt];
-			if (delay === undefined) throw new Error(`Timed out acquiring tree concurrency admission lock at '${directory}'.`);
-			waitForFileSystemRetry(delay);
-		}
-	}
-	try {
-		return operation();
-	} finally {
-		const owner = readJson(path.join(lockPath, "owner.json"));
-		if (isRecord(owner) && owner.token === token) removeQuietly(lockPath);
-	}
-}
-
-// ---------------------------------------------------------------------------------------
-// Pool
-// ---------------------------------------------------------------------------------------
 
 function poolPath(directory: string): string {
 	return path.join(directory, "pool.json");
+}
+
+function claimPath(directory: string, runId: string): string {
+	return path.join(directory, "claims", `${encodeURIComponent(runId)}.json`);
+}
+
+function ticketsDir(directory: string): string {
+	return path.join(directory, "tickets");
 }
 
 function readPoolFile(directory: string): PoolFile {
@@ -289,43 +257,25 @@ function validateDirectory(directory: string): string {
 	return realDirectory;
 }
 
-/** Opens (creating if needed) the pool of a root run; the latest opener's limit is the pool's. */
-export function openTreeConcurrencyPool(rootRunId: string, limit: number): TreeConcurrencyDescriptor {
-	if (!Number.isInteger(limit) || limit <= 0) throw new Error("Tree concurrency limit must be a positive integer.");
-	fs.mkdirSync(TREE_CONCURRENCY_ROOT, { recursive: true, mode: 0o700 });
-	const directory = path.join(TREE_CONCURRENCY_ROOT, safeRootRunId(rootRunId));
-	ensurePoolDirectories(directory);
-	return withAdmissionLock(directory, () => {
-		const existing = readJson(poolPath(directory));
-		const createdAt = isRecord(existing) && typeof existing.createdAt === "number" ? existing.createdAt : Date.now();
-		if (!isRecord(existing) || existing.rootRunId !== rootRunId || existing.limit !== limit) {
-			writeJson(poolPath(directory), { version: 1, rootRunId, limit, createdAt } satisfies PoolFile);
-		}
-		return { version: 1, rootRunId, directory: validateDirectory(directory), limit };
-	});
+function readTreeSlotClaim(directory: string, runId: string): TreeSlotClaim | undefined {
+	const parsed = readJson(claimPath(directory, runId));
+	return isRecord(parsed) && parsed.version === 1 && parsed.runId === runId && parseRecordedPid(parsed.launcher) && (parsed.state === "active" || parsed.state === "yielded") ? (parsed as unknown as TreeSlotClaim) : undefined;
 }
 
-/** A descriptor as it travels into children; the pool's limit wins over the copy's. */
-export function validateTreeConcurrencyDescriptor(value: unknown): TreeConcurrencyDescriptor {
-	if (!isRecord(value) || value.version !== 1 || typeof value.rootRunId !== "string" || !value.rootRunId || typeof value.directory !== "string" || !value.directory) {
-		throw new Error("Tree concurrency descriptor is missing or invalid.");
+function listClaims(directory: string): TreeSlotClaim[] {
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(path.join(directory, "claims"), { withFileTypes: true });
+	} catch {
+		return [];
 	}
-	const directory = validateDirectory(value.directory);
-	const pool = readPoolFile(directory);
-	if (pool.rootRunId !== value.rootRunId) throw new Error("Tree concurrency descriptor does not match its pool.");
-	return { version: 1, rootRunId: value.rootRunId, directory, limit: pool.limit };
-}
-
-// ---------------------------------------------------------------------------------------
-// Claims and tickets
-// ---------------------------------------------------------------------------------------
-
-function claimPath(directory: string, runId: string): string {
-	return path.join(directory, "claims", `${encodeURIComponent(runId)}.json`);
-}
-
-function ticketsDir(directory: string): string {
-	return path.join(directory, "tickets");
+	const claims: TreeSlotClaim[] = [];
+	for (const entry of entries) {
+		if (!entry.isFile() || entry.name.endsWith(".tmp")) continue;
+		const claim = readTreeSlotClaim(directory, decodeURIComponent(entry.name.slice(0, -".json".length)));
+		if (claim) claims.push(claim);
+	}
+	return claims;
 }
 
 function listTickets(directory: string): Ticket[] {
@@ -340,93 +290,24 @@ function listTickets(directory: string): Ticket[] {
 		if (!entry.isFile()) continue;
 		const parsed = readJson(path.join(ticketsDir(directory), entry.name));
 		if (isRecord(parsed) && parsed.version === 1 && typeof parsed.ticketId === "string" && typeof parsed.runId === "string"
-			&& (parsed.purpose === "start" || parsed.purpose === "resume") && Number.isFinite(parsed.sequence) && Number.isFinite(parsed.enqueuedAt)) {
+			&& (parsed.purpose === "start" || parsed.purpose === "resume") && Number.isFinite(parsed.sequence) && Number.isFinite(parsed.enqueuedAt) && parseRecordedPid(parsed.waiter)) {
 			tickets.push(parsed as unknown as Ticket);
 		}
 	}
 	return tickets.sort((a, b) => a.sequence - b.sequence || a.ticketId.localeCompare(b.ticketId));
 }
 
-function listClaims(directory: string): TreeSlotClaim[] {
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(path.join(directory, "claims"), { withFileTypes: true });
-	} catch {
-		return [];
-	}
-	const claims: TreeSlotClaim[] = [];
-	for (const entry of entries) {
-		if (!entry.isFile()) continue;
-		const parsed = readJson(path.join(directory, "claims", entry.name));
-		if (isRecord(parsed) && parsed.version === 1 && typeof parsed.runId === "string" && (parsed.state === "active" || parsed.state === "yielded") && parseRecordedPid(parsed.launcher) && (parsed.queuedMs === undefined || Number.isFinite(parsed.queuedMs))) {
-			claims.push(parsed as unknown as TreeSlotClaim);
-		}
-	}
-	return claims;
-}
-
-export function readTreeSlotClaim(directory: string, runId: string): TreeSlotClaim | undefined {
-	const parsed = readJson(claimPath(directory, runId));
-	return isRecord(parsed) && parsed.version === 1 && parsed.runId === runId && parseRecordedPid(parsed.launcher) ? (parsed as unknown as TreeSlotClaim) : undefined;
-}
-
-function processStartKey(pid: number): string | undefined {
-	if (process.platform === "win32") return undefined;
-	try {
-		const raw = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 1_000 }).trim();
-		return raw ? raw : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/** The current process as a holder identity. */
-export function currentTreeProcessIdentity(): TreeProcessIdentity {
-	const startedAt = processStartKey(process.pid);
-	return { ...currentRecordedPid(), ...(startedAt ? { startedAt } : {}) };
-}
-
-/** Dead, or alive with the same start time; "unknown" keeps the claim (conservative). */
-export function treeProcessLiveness(identity: TreeProcessIdentity): PidLiveness {
-	const liveness = checkRecordedPidLiveness(identity);
-	if (liveness !== "alive" || !identity.startedAt) return liveness;
-	return processStartKey(identity.pid) === identity.startedAt ? "alive" : "dead";
-}
-
-function claimLiveness(claim: TreeSlotClaim): PidLiveness {
-	if (claim.holder) return treeProcessLiveness(claim.holder);
-	// Not yet attached: the launcher keeps the claim only while it lives; a child that did start attaches itself.
-	return checkRecordedPidLiveness(claim.launcher);
-}
-
-/** Under the lock: drops dead claims and tickets. Returns the run ids whose claims died. */
-function reclaim(directory: string): void {
-	for (const claim of listClaims(directory)) {
-		if (claimLiveness(claim) === "dead") {
-			removeQuietly(claimPath(directory, claim.runId));
-		}
-	}
-	for (const ticket of listTickets(directory)) {
-		if (checkRecordedPidLiveness(ticket.waiter) === "dead") {
-			removeQuietly(path.join(ticketsDir(directory), `${ticket.ticketId}.json`));
-		}
-	}
-}
-
-function nextSequence(directory: string): number {
-	const file = path.join(directory, "sequence.json");
-	const parsed = readJson(file);
-	const next = (isRecord(parsed) && typeof parsed.sequence === "number" && Number.isFinite(parsed.sequence) ? parsed.sequence : 0) + 1;
-	writeJson(file, { sequence: next });
-	return next;
-}
-
 function enqueueTicket(directory: string, input: { runId: string; purpose: Ticket["purpose"] }): Ticket {
-	const ticket: Ticket = { version: 1, ticketId: randomUUID(), sequence: nextSequence(directory), runId: input.runId, purpose: input.purpose, enqueuedAt: Date.now(), waiter: currentRecordedPid() };
-	writeJson(path.join(ticketsDir(directory), `${ticket.ticketId}.json`), ticket);
+	const sequenceFile = path.join(directory, "sequence.json");
+	const parsed = readJson(sequenceFile);
+	const sequence = (isRecord(parsed) && typeof parsed.sequence === "number" && Number.isFinite(parsed.sequence) ? parsed.sequence : 0) + 1;
+	writeFileAtomic(sequenceFile, { sequence });
+	const ticket: Ticket = { version: 1, ticketId: randomUUID(), sequence, runId: input.runId, purpose: input.purpose, enqueuedAt: Date.now(), waiter: currentRecordedPid() };
+	writeFileAtomic(path.join(ticketsDir(directory), `${ticket.ticketId}.json`), ticket);
 	return ticket;
 }
 
+/** Lock-free: removal by exact file name needs no lock; a concurrent promoter of the same ticket cannot exist. */
 function removeTicket(directory: string, ticketId: string): void {
 	removeQuietly(path.join(ticketsDir(directory), `${ticketId}.json`));
 }
@@ -440,14 +321,179 @@ function activeCount(directory: string): number {
 }
 
 // ---------------------------------------------------------------------------------------
+// Admission lock: awaited with backoff for as long as its owner lives; dead owners are reclaimed
+// ---------------------------------------------------------------------------------------
+
+const ADMISSION_LOCK_STALE_MS = 60_000;
+
+function admissionLockOwner(lockPath: string): (RecordedPid & { token?: string }) | undefined {
+	const parsed = readJson(path.join(lockPath, "owner.json"));
+	const recorded = parseRecordedPid(parsed);
+	return recorded ? { ...recorded, ...(isRecord(parsed) && typeof parsed.token === "string" ? { token: parsed.token } : {}) } : undefined;
+}
+
+function admissionLockIsStale(lockPath: string): boolean {
+	const owner = admissionLockOwner(lockPath);
+	if (owner) return checkRecordedPidLiveness(owner) === "dead";
+	try {
+		return Date.now() - fs.statSync(lockPath).mtimeMs > ADMISSION_LOCK_STALE_MS;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
+}
+
+function tryTakeLock(lockPath: string, token: string): boolean {
+	try {
+		fs.mkdirSync(lockPath, { mode: 0o700 });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw error;
+	}
+	try {
+		writeFileAtomic(path.join(lockPath, "owner.json"), { ...currentRecordedPid(), token });
+	} catch (error) {
+		removeQuietly(lockPath);
+		throw error;
+	}
+	return true;
+}
+
+function backoffMs(attempt: number): number {
+	return Math.min(25 * 2 ** Math.min(attempt, 6), 1_000);
+}
+
+/**
+ * Runs `operation` under the pool's admission lock, waiting as long as the lock's owner lives (dead owners are
+ * reclaimed, a lock without a live owner is stale after a minute). Waiting is asynchronous: the event loop
+ * never blocks. Aborts with `signal`.
+ */
+async function withLock<T>(directory: string, operation: () => T, signal?: AbortSignal): Promise<T> {
+	const lockPath = path.join(directory, "admission.lock");
+	const token = randomUUID();
+	for (let attempt = 0; ; attempt++) {
+		if (signal?.aborted) throw new TreeSlotAbortedError();
+		if (tryTakeLock(lockPath, token)) {
+			try {
+				return operation();
+			} finally {
+				if (admissionLockOwner(lockPath)?.token === token) removeQuietly(lockPath);
+			}
+		}
+		if (admissionLockIsStale(lockPath)) {
+			const stalePath = path.join(directory, `admission.stale-${randomUUID()}`);
+			try {
+				fs.renameSync(lockPath, stalePath);
+				removeQuietly(stalePath);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+			continue;
+		}
+		await sleep(backoffMs(attempt), undefined, { signal }).catch(() => undefined);
+	}
+}
+
+// ---------------------------------------------------------------------------------------
+// Liveness
+// ---------------------------------------------------------------------------------------
+
+/** Start times of every pid in one `ps` run, under the C locale so the format never drifts; undefined when `ps` is unavailable. */
+function processStartKeys(): Map<number, string> | undefined {
+	if (process.platform === "win32") return undefined;
+	try {
+		const output = execFileSync("ps", ["-axo", "pid=,lstart="], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000, env: { ...process.env, LC_ALL: "C", LANG: "C" } });
+		const keys = new Map<number, string>();
+		for (const line of output.split("\n")) {
+			const match = /^\s*(\d+)\s+(.+?)\s*$/u.exec(line);
+			if (match) keys.set(Number(match[1]), match[2]!);
+		}
+		return keys;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The current process as a holder identity. */
+export function currentTreeProcessIdentity(): TreeProcessIdentity {
+	const startedAt = processStartKeys()?.get(process.pid);
+	return { ...currentRecordedPid(), ...(startedAt ? { startedAt } : {}) };
+}
+
+/** Dead, or alive with the same start time; a `ps` that cannot answer makes the start-time check "unknown". */
+export function treeProcessLiveness(identity: TreeProcessIdentity, startKeys = processStartKeys()): PidLiveness {
+	const liveness = checkRecordedPidLiveness(identity);
+	if (liveness !== "alive" || !identity.startedAt) return liveness;
+	if (!startKeys) return "unknown";
+	return startKeys.get(identity.pid) === identity.startedAt ? "alive" : "dead";
+}
+
+function claimLiveness(claim: TreeSlotClaim, startKeys: Map<number, string> | undefined): PidLiveness {
+	if (claim.holder) return treeProcessLiveness(claim.holder, startKeys);
+	// Not yet attached: the launcher keeps the claim only while it lives; a child that did start attaches itself.
+	return checkRecordedPidLiveness(claim.launcher);
+}
+
+/** Under the lock: drops dead claims and tickets, and claims whose liveness stayed unknown for a day. */
+function reclaim(directory: string): void {
+	const claims = listClaims(directory);
+	if (!claims.length && !listTickets(directory).length) return;
+	const startKeys = processStartKeys();
+	const now = Date.now();
+	for (const claim of claims) {
+		const liveness = claimLiveness(claim, startKeys);
+		if (liveness === "dead" || (liveness === "unknown" && now - claim.acquiredAt > UNKNOWN_LIVENESS_MAX_AGE_MS)) {
+			removeQuietly(claimPath(directory, claim.runId));
+		}
+	}
+	for (const ticket of listTickets(directory)) {
+		if (checkRecordedPidLiveness(ticket.waiter) === "dead") removeTicket(directory, ticket.ticketId);
+	}
+}
+
+// ---------------------------------------------------------------------------------------
+// Pool
+// ---------------------------------------------------------------------------------------
+
+const openPools = new Map<string, TreeConcurrencyDescriptor>();
+
+/** Opens (creating if needed) the pool of a root run; the latest opener's limit is the pool's. Cached per process. */
+export async function openTreeConcurrencyPool(rootRunId: string, limit: number): Promise<TreeConcurrencyDescriptor> {
+	if (!Number.isInteger(limit) || limit <= 0) throw new Error("Tree concurrency limit must be a positive integer.");
+	const key = `${rootRunId}\n${limit}`;
+	const cached = openPools.get(key);
+	if (cached) return cached;
+	fs.mkdirSync(TREE_CONCURRENCY_ROOT, { recursive: true, mode: 0o700 });
+	const rawDirectory = path.join(TREE_CONCURRENCY_ROOT, safeRootRunId(rootRunId));
+	ensurePoolDirectories(rawDirectory);
+	const descriptor = await withLock(rawDirectory, () => {
+		const existing = readJson(poolPath(rawDirectory));
+		const createdAt = isRecord(existing) && typeof existing.createdAt === "number" ? existing.createdAt : Date.now();
+		if (!isRecord(existing) || existing.rootRunId !== rootRunId || existing.limit !== limit) {
+			writeFileAtomic(poolPath(rawDirectory), { version: 1, rootRunId, limit, createdAt } satisfies PoolFile);
+		}
+		return { version: 1, rootRunId, directory: validateDirectory(rawDirectory), limit } satisfies TreeConcurrencyDescriptor;
+	});
+	openPools.set(key, descriptor);
+	return descriptor;
+}
+
+/** A descriptor as it travels into children; the pool's limit wins over the copy's. */
+export function validateTreeConcurrencyDescriptor(value: unknown): TreeConcurrencyDescriptor {
+	if (!isRecord(value) || value.version !== 1 || typeof value.rootRunId !== "string" || !value.rootRunId || typeof value.directory !== "string" || !value.directory) {
+		throw new Error("Tree concurrency descriptor is missing or invalid.");
+	}
+	const directory = validateDirectory(value.directory);
+	const pool = readPoolFile(directory);
+	if (pool.rootRunId !== value.rootRunId) throw new Error("Tree concurrency descriptor does not match its pool.");
+	return { version: 1, rootRunId: value.rootRunId, directory, limit: pool.limit };
+}
+
+// ---------------------------------------------------------------------------------------
 // Handle
 // ---------------------------------------------------------------------------------------
 
-function writeClaim(directory: string, claim: TreeSlotClaim): void {
-	writeJson(claimPath(directory, claim.runId), claim);
-}
-
-/** A handle on a run's claim: yields and resumes it from inside the run's own process. */
+/** A handle on a run's claim: yields, resumes and releases it from inside the run's own process. */
 export function treeSlotHandle(descriptor: TreeConcurrencyDescriptor, runId: string): TreeSlotHandle {
 	return createHandle(descriptor, runId);
 }
@@ -455,43 +501,41 @@ export function treeSlotHandle(descriptor: TreeConcurrencyDescriptor, runId: str
 function createHandle(descriptor: TreeConcurrencyDescriptor, runId: string): TreeSlotHandle {
 	const directory = descriptor.directory;
 	const self = () => readTreeSlotClaim(directory, runId);
+	/** Aborted by release(), so an admission still waiting stops instead of leaving a ghost. */
+	const lifetime = new AbortController();
 	return {
 		descriptor,
 		runId,
 		markStarted(pid: number) {
-			withAdmissionLock(directory, () => {
-				const claim = self();
-				if (!claim || claim.holder) return;
-				const startedAt = processStartKey(pid);
-				writeClaim(directory, { ...claim, holder: { pid, ...identityScope(), ...(startedAt ? { startedAt } : {}) }, updatedAt: Date.now() });
-			});
+			const claim = self();
+			if (!claim || claim.holder) return;
+			const startedAt = processStartKeys()?.get(pid);
+			writeFileAtomic(claimPath(directory, runId), { ...claim, holder: { pid, ...identityScope(), ...(startedAt ? { startedAt } : {}) }, updatedAt: Date.now() });
 		},
-		attachSelf(kind: TreeSlotKind = "runner") {
-			withAdmissionLock(directory, () => {
+		async attachSelf(kind: TreeSlotKind = "runner") {
+			await withLock(directory, () => {
 				const claim = self();
-				if (!claim) throw new Error(`Tree concurrency: run '${runId}' holds no claim to attach to; call attachOwnTreeSlot.`);
-				writeClaim(directory, { ...claim, kind, holder: currentTreeProcessIdentity(), state: "active", updatedAt: Date.now(), generation: claim.generation + 1 });
+				if (!claim) throw new Error(`Tree concurrency: run '${runId}' holds no claim; acquire one first (attachOwnTreeSlot does).`);
+				// The state is kept: a revived run that was yielded stays yielded and takes its turn at turn_start.
+				writeFileAtomic(claimPath(directory, runId), { ...claim, kind, holder: currentTreeProcessIdentity(), updatedAt: Date.now(), generation: claim.generation + 1 });
 				removeTicketsOfRun(directory, runId);
-			});
+			}, lifetime.signal);
 		},
 		release() {
-			return withAdmissionLock(directory, () => {
-				const existed = !!self();
-				removeQuietly(claimPath(directory, runId));
-				removeTicketsOfRun(directory, runId);
-				return existed;
-			});
+			lifetime.abort(new TreeSlotAbortedError());
+			const existed = fs.existsSync(claimPath(directory, runId));
+			removeQuietly(claimPath(directory, runId));
+			removeTicketsOfRun(directory, runId);
+			return existed;
 		},
 		yield() {
-			return withAdmissionLock(directory, () => {
-				const claim = self();
-				if (!claim || claim.state !== "active") return false;
-				writeClaim(directory, { ...claim, state: "yielded", updatedAt: Date.now() });
-				return true;
-			});
+			const claim = self();
+			if (!claim || claim.state !== "active") return false;
+			writeFileAtomic(claimPath(directory, runId), { ...claim, state: "yielded", updatedAt: Date.now() });
+			return true;
 		},
 		async resume(options = {}) {
-			await resumeHandle(createHandle(descriptor, runId), options);
+			await resumeHandle({ descriptor, runId, signal: lifetime.signal }, options);
 		},
 		state() {
 			return self()?.state ?? "none";
@@ -507,47 +551,92 @@ function identityScope(): Pick<RecordedPid, "pidNamespaceScope" | "bootId"> {
 	return { ...(recorded.pidNamespaceScope ? { pidNamespaceScope: recorded.pidNamespaceScope } : {}), ...(recorded.bootId ? { bootId: recorded.bootId } : {}) };
 }
 
-async function resumeHandle(handle: TreeSlotHandle, options: { kind?: TreeSlotKind; signal?: AbortSignal; pollMs?: number }): Promise<void> {
-	const directory = handle.descriptor.directory;
-	const runId = handle.runId;
+interface ResumeTarget {
+	descriptor: TreeConcurrencyDescriptor;
+	runId: string;
+	/** The handle's own lifetime: release() aborts it. */
+	signal: AbortSignal;
+}
+
+async function resumeHandle(target: ResumeTarget, options: { kind?: TreeSlotKind; signal?: AbortSignal; pollMs?: number }): Promise<void> {
+	const { descriptor, runId } = target;
+	const directory = descriptor.directory;
+	const controller = new AbortController();
+	const onAbort = () => controller.abort(target.signal.reason);
+	if (target.signal.aborted) controller.abort(target.signal.reason);
+	else target.signal.addEventListener("abort", onAbort, { once: true });
+	const outer = options.signal;
+	if (outer) {
+		if (outer.aborted) controller.abort(outer.reason);
+		else outer.addEventListener("abort", () => controller.abort(outer.reason), { once: true });
+	}
+	const signal = controller.signal;
 	let ticket: Ticket | undefined;
-	for (;;) {
-		const outcome = withAdmissionLock(directory, () => {
-			reclaim(directory);
-			const claim = readTreeSlotClaim(directory, runId);
-			if (claim?.state === "active") return "active";
-			if (!ticket) ticket = enqueueTicket(directory, { runId, purpose: claim ? "resume" : "start" });
-			const head = listTickets(directory)[0];
-			if (head?.ticketId !== ticket.ticketId) return "waiting";
-			if (activeCount(directory) >= readPoolFile(directory).limit) return "waiting";
-			const now = Date.now();
-			const queuedMs = Math.max(0, now - ticket.enqueuedAt);
-			if (claim) writeClaim(directory, { ...claim, state: "active", updatedAt: now, generation: claim.generation + 1, queuedMs });
-			else writeClaim(directory, { version: 1, rootRunId: handle.descriptor.rootRunId, runId, kind: options.kind ?? "runner", state: "active", launcher: currentRecordedPid(), acquiredAt: now, updatedAt: now, generation: 1, queuedMs });
-			removeTicket(directory, ticket.ticketId);
-			return "active";
-		});
-		if (outcome === "active") return;
-		if (options.signal?.aborted) {
-			if (ticket) withAdmissionLock(directory, () => removeTicket(directory, ticket!.ticketId));
-			throw new TreeSlotAbortedError();
+	try {
+		for (;;) {
+			const outcome = await withLock(directory, () => {
+				reclaim(directory);
+				const claim = readTreeSlotClaim(directory, runId);
+				if (claim?.state === "active") return "active";
+				if (!ticket) ticket = enqueueTicket(directory, { runId, purpose: claim ? "resume" : "start" });
+				const head = listTickets(directory)[0];
+				if (head?.ticketId !== ticket.ticketId) return "waiting";
+				if (activeCount(directory) >= readPoolFile(directory).limit) return "waiting";
+				const now = Date.now();
+				const queuedMs = Math.max(0, now - ticket.enqueuedAt);
+				if (claim) writeFileAtomic(claimPath(directory, runId), { ...claim, state: "active", updatedAt: now, generation: claim.generation + 1, queuedMs });
+				else writeFileAtomic(claimPath(directory, runId), { version: 1, rootRunId: descriptor.rootRunId, runId, kind: options.kind ?? "runner", state: "active", launcher: currentRecordedPid(), acquiredAt: now, updatedAt: now, generation: 1, queuedMs } satisfies TreeSlotClaim);
+				removeTicket(directory, ticket.ticketId);
+				return "active";
+			}, signal);
+			if (outcome === "active") {
+				if (signal.aborted) {
+					// Released or aborted while the promotion was in flight: leave nothing behind.
+					removeQuietly(claimPath(directory, runId));
+					removeTicketsOfRun(directory, runId);
+					throw new TreeSlotAbortedError();
+				}
+				return;
+			}
+			await sleep(options.pollMs ?? DEFAULT_TREE_SLOT_POLL_MS, undefined, { signal }).catch(() => undefined);
 		}
-		await sleep(options.pollMs ?? DEFAULT_TREE_SLOT_POLL_MS, undefined, { signal: options.signal }).catch(() => undefined);
+	} finally {
+		target.signal.removeEventListener("abort", onAbort);
+		// A waiter that throws or aborts takes its ticket with it: a ghost at the FIFO head would hold the whole tree.
+		if (ticket) removeTicket(directory, ticket.ticketId);
 	}
 }
 
-/** Claims a slot for a run about to start, waiting its FIFO turn; abortable, never rejects for capacity. */
+/** Claims a slot for a run about to start, waiting its FIFO turn; never rejects for capacity, only for `signal`. */
 export async function acquireTreeSlot(descriptor: TreeConcurrencyDescriptor, input: { runId: string; kind: TreeSlotKind; signal?: AbortSignal; pollMs?: number }): Promise<TreeSlotHandle> {
 	const directory = descriptor.directory;
 	ensurePoolDirectories(directory);
-	const runId = input.runId;
-	const alreadyHeld = withAdmissionLock(directory, () => {
-		reclaim(directory);
-		return !!readTreeSlotClaim(directory, runId);
-	});
-	if (alreadyHeld) return createHandle(descriptor, runId);
-	await resumeHandle(createHandle(descriptor, runId), { kind: input.kind, signal: input.signal, pollMs: input.pollMs });
-	return createHandle(descriptor, runId);
+	const handle = createHandle(descriptor, input.runId);
+	await handle.resume({ kind: input.kind, signal: input.signal, pollMs: input.pollMs });
+	return handle;
+}
+
+/** The run this process is: its own claim, for yield on settle and resume before the next turn. */
+let ownSlot: TreeSlotHandle | undefined;
+
+export function setOwnTreeSlot(handle: TreeSlotHandle | undefined): void {
+	ownSlot = handle;
+}
+
+export function ownTreeSlot(): TreeSlotHandle | undefined {
+	return ownSlot;
+}
+
+/**
+ * From inside a run's process: takes over the claim the launcher acquired, or waits for a slot in FIFO order when
+ * there is none (a run that outlived its launcher), and makes this process the holder.
+ */
+export async function attachOwnTreeSlot(descriptor: TreeConcurrencyDescriptor, runId: string, kind: TreeSlotKind, options: { signal?: AbortSignal; pollMs?: number } = {}): Promise<TreeSlotHandle> {
+	const handle = createHandle(descriptor, runId);
+	if (handle.state() === "none") await handle.resume({ kind, signal: options.signal, pollMs: options.pollMs });
+	await handle.attachSelf(kind);
+	setOwnTreeSlot(handle);
+	return handle;
 }
 
 const blockedParents = new Map<string, number>();
@@ -573,32 +662,9 @@ export function yieldTreeSlotWhileBlocked(handle: TreeSlotHandle): () => void {
 	};
 }
 
-/** The run this process is: its own claim, for yield on settle and resume before the next turn. */
-let ownSlot: TreeSlotHandle | undefined;
-
-export function setOwnTreeSlot(handle: TreeSlotHandle | undefined): void {
-	ownSlot = handle;
-}
-
-export function ownTreeSlot(): TreeSlotHandle | undefined {
-	return ownSlot;
-}
-
-/**
- * From inside a run's process: takes over the claim the launcher acquired, or waits for a slot
- * in FIFO order when there is none (a run that outlived its launcher), and makes this process the holder.
- */
-export async function attachOwnTreeSlot(descriptor: TreeConcurrencyDescriptor, runId: string, kind: TreeSlotKind, options: { signal?: AbortSignal; pollMs?: number } = {}): Promise<TreeSlotHandle> {
-	const handle = createHandle(descriptor, runId);
-	if (handle.state() === "none") await handle.resume({ kind, signal: options.signal, pollMs: options.pollMs });
-	handle.attachSelf(kind);
-	setOwnTreeSlot(handle);
-	return handle;
-}
-
-export function treeConcurrencySnapshot(descriptor: TreeConcurrencyDescriptor): TreeConcurrencySnapshot {
+export async function treeConcurrencySnapshot(descriptor: TreeConcurrencyDescriptor): Promise<TreeConcurrencySnapshot> {
 	const directory = descriptor.directory;
-	return withAdmissionLock(directory, () => {
+	return withLock(directory, () => {
 		reclaim(directory);
 		const claims = listClaims(directory);
 		const tickets = listTickets(directory);

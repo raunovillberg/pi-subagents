@@ -70,7 +70,7 @@ import { inheritedNestedParentAddressOf, inheritedNestedRouteOf, nestedResultsPa
 import { SUBAGENT_PARENT_SESSION_ENV, type ChildRuntimeConfig } from "../shared/child-runtime-config.ts";
 import { childSessionFactoryModule } from "../shared/child-session.ts";
 import { inheritedChildRuntime } from "../shared/child-launch.ts";
-import { acquireTreeSlot, formatTreeConcurrency, openTreeConcurrencyPool, readSettingsTreeConcurrencyLimit, resolveTreeConcurrencyLimit, treeConcurrencySnapshot, validateTreeConcurrencyDescriptor, type TreeConcurrencyDescriptor, type TreeSlotHandle } from "./tree-concurrency.ts";
+import { acquireTreeSlot, formatTreeConcurrency, openTreeConcurrencyPool, resolveTreeConcurrencyLimitFor, treeConcurrencySnapshot, validateTreeConcurrencyDescriptor, type TreeConcurrencyDescriptor, type TreeSlotHandle } from "./tree-concurrency.ts";
 import { resultFilePath } from "./result-files.ts";
 import { updateActiveRunIndex } from "./active-run-index.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
@@ -203,10 +203,15 @@ interface AsyncExecutionContext {
  * registered its model's provider, and still resolves the model when a built-in provider
  * has the same id. Name that provider so a failed run can say so.
  */
+/** Whether this launch draws on a tree pool at all (an inherited one, or a configured limit); decided without touching the pool. */
+function treeConcurrencyApplies(ctx: AsyncExecutionContext): boolean {
+	return !!ctx.childRuntime?.treeConcurrency || resolveTreeConcurrencyLimitFor(ctx.cwd, ctx.treeConcurrencyLimit) !== undefined;
+}
+
 /** The tree's pool: a nested launcher inherits it; a top-level one opens its session's pool when the limit is configured. */
-function resolveTreeConcurrency(ctx: AsyncExecutionContext): TreeConcurrencyDescriptor | undefined {
+async function resolveTreeConcurrency(ctx: AsyncExecutionContext): Promise<TreeConcurrencyDescriptor | undefined> {
 	if (ctx.childRuntime?.treeConcurrency) return validateTreeConcurrencyDescriptor(ctx.childRuntime.treeConcurrency);
-	const limit = readSettingsTreeConcurrencyLimit(ctx.cwd) ?? resolveTreeConcurrencyLimit(ctx.treeConcurrencyLimit);
+	const limit = resolveTreeConcurrencyLimitFor(ctx.cwd, ctx.treeConcurrencyLimit);
 	return limit ? openTreeConcurrencyPool(ctx.currentSessionId, limit) : undefined;
 }
 
@@ -219,32 +224,40 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
  * again when the launch reports an error. The run keeps the slot otherwise: the runner attaches to it, and it
  * dies with the run.
  */
-function withTreeSlot<P extends { ctx: AsyncExecutionContext; machine?: string; treeSlot?: TreeSlotHandle }>(
+export async function withTreeSlot<P extends { ctx: AsyncExecutionContext; machine?: string; treeSlot?: TreeSlotHandle }>(
 	id: string,
 	params: P,
+	mode: "single" | "chain",
 	start: (id: string, params: P) => AsyncExecutionResult | Promise<AsyncExecutionResult>,
-): AsyncExecutionResult | Promise<AsyncExecutionResult> {
-	const descriptor = resolveTreeConcurrency(params.ctx);
-	if (!descriptor) return start(id, params);
-	return acquireTreeSlot(descriptor, { runId: id, kind: params.machine ? "placed" : "runner" }).then((treeSlot) => {
-		const result = start(id, { ...params, treeSlot });
-		// An error frees the slot; a start reports the tree's state so the caller sees the queue it queued in.
-		const settle = (settled: AsyncExecutionResult): AsyncExecutionResult => {
-			if (settled.isError) {
-				treeSlot.release();
-				return settled;
-			}
-			const snapshot = treeConcurrencySnapshot(descriptor);
-			const waited = treeSlot.queuedMs() ?? 0;
-			const line = `${formatTreeConcurrency(snapshot)}${waited >= 1_000 ? ` · waited ${Math.round(waited / 1_000)}s for a slot` : ""}`;
-			return {
-				...settled,
-				details: { ...settled.details, treeConcurrency: { ...snapshot, admissionWaitMs: waited } },
-				content: settled.content.map((item, index) => index === 0 && item.type === "text" ? { ...item, text: `${line}\n${item.text}` } : item),
-			};
-		};
-		return isPromiseLike(result) ? result.then(settle) : settle(result);
-	});
+): Promise<AsyncExecutionResult> {
+	// Admission problems are the launch's problems: a start error, never a rejection, and never a leaked slot.
+	let treeSlot: TreeSlotHandle | undefined;
+	let result: AsyncExecutionResult;
+	try {
+		const descriptor = await resolveTreeConcurrency(params.ctx);
+		if (descriptor) treeSlot = await acquireTreeSlot(descriptor, { runId: id, kind: params.machine ? "placed" : "runner" });
+		const started = start(id, { ...params, treeSlot });
+		result = await (isPromiseLike(started) ? started : Promise.resolve(started));
+	} catch (error) {
+		treeSlot?.release();
+		return formatAsyncStartError(mode, `Tree concurrency admission failed for '${id}': ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (result.isError) {
+		treeSlot?.release();
+		return result;
+	}
+	if (!treeSlot) return result;
+	// A start reports the tree's state so the caller sees the queue it queued in; the line is informational only.
+	let line = "";
+	try {
+		const snapshot = await treeConcurrencySnapshot(treeSlot.descriptor);
+		const waited = treeSlot.queuedMs() ?? 0;
+		line = `${formatTreeConcurrency(snapshot)}${waited >= 1_000 ? ` · waited ${Math.round(waited / 1_000)}s for a slot` : ""}`;
+		result = { ...result, details: { ...result.details, treeConcurrency: { ...snapshot, admissionWaitMs: waited } } };
+	} catch {
+		// the state line is not worth failing a live run for
+	}
+	return line ? { ...result, content: result.content.map((item, index) => index === 0 && item.type === "text" ? { ...item, text: `${line}\n${item.text}` } : item) } : result;
 }
 
 function parentExtensionProviderForChild(ctx: AsyncExecutionContext, disableAmbientExtensions: boolean, model: string | undefined, availableModels: AvailableModelInfo[] | undefined, preferredProvider: string | undefined): string | undefined {
@@ -1556,7 +1569,7 @@ export function executeAsyncChain(
 	id: string,
 	params: AsyncChainParams,
 ): AsyncExecutionResult | Promise<AsyncExecutionResult> {
-	return withTreeSlot(id, params, startAsyncChain);
+	return treeConcurrencyApplies(params.ctx) ? withTreeSlot(id, params, "chain", startAsyncChain) : startAsyncChain(id, params);
 }
 
 function startAsyncChain(
@@ -1805,7 +1818,7 @@ function startAsyncChain(
 		return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': runner identity unavailable`);
 	}
 	if (spawnResult.pid) {
-		if (treeSlot && !params.machine) treeSlot.markStarted(spawnResult.pid);
+		if (treeSlot) treeSlot.markStarted(spawnResult.pid);
 		const eventFirstStep = eventChain[0];
 		if (!eventFirstStep) {
 			return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': event chain has no steps`);
@@ -1916,7 +1929,10 @@ function startAsyncChain(
 		details: { mode: resultMode, runId: id, results: [], asyncId: id, asyncDir, workflowGraph, ...(capabilityCeiling ? { capabilityCeiling } : {}), ...(params.parentWorkflowRunId ? { parentWorkflowRunId: params.parentWorkflowRunId } : {}), ...(params.workflowKey ? { workflowKey: params.workflowKey } : {}), ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs, deadlineAt } : {}), ...(params.toolBudget ? { toolBudget: params.toolBudget } : {}), ...(initialUsageBudget ? { usageBudget: initialUsageBudget } : {}) },
 	};
 	};
-	return spawnResultOrPromise instanceof Promise ? spawnResultOrPromise.then(finishSpawnResult) : finishSpawnResult(spawnResultOrPromise);
+	// A runner spawn that rejects is a failed start too: the slot must not outlive it.
+	return spawnResultOrPromise instanceof Promise
+		? spawnResultOrPromise.then(finishSpawnResult, (error: unknown) => { treeSlot?.release(); return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': ${error instanceof Error ? error.message : String(error)}`); })
+		: finishSpawnResult(spawnResultOrPromise);
 }
 
 export function workflowAwaitedAsyncResultPath(asyncDir: string): string {
@@ -1927,7 +1943,8 @@ export function executeAsyncSingle(
 	id: string,
 	params: AsyncSingleParams,
 ): AsyncExecutionResult | Promise<AsyncExecutionResult> {
-	return withTreeSlot(id, params, startAsyncSingle);
+	// Without a limit the sync contract is untouched: validation errors return synchronously, as before.
+	return treeConcurrencyApplies(params.ctx) ? withTreeSlot(id, params, "single", startAsyncSingle) : startAsyncSingle(id, params);
 }
 
 function startAsyncSingle(
@@ -2482,7 +2499,7 @@ function startAsyncSingle(
 		return formatAsyncStartError("single", `Failed to start async run '${id}': runner identity unavailable`);
 	}
 	if (spawnResult.pid) {
-		if (treeSlot && !params.machine) treeSlot.markStarted(spawnResult.pid);
+		if (treeSlot) treeSlot.markStarted(spawnResult.pid);
 		if (inheritedNestedRoute && nestedAddress) {
 			const now = Date.now();
 			try {
@@ -2549,5 +2566,8 @@ function startAsyncSingle(
 		details: { mode: "single", runId: id, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}), results: [], asyncId: id, asyncDir, launchContractDigest, launchResolvedExtensions, ...(capabilityCeiling ? { capabilityCeiling } : {}), ...(params.context ? { context: params.context } : {}), ...(timeoutMs !== undefined ? { timeoutMs, deadlineAt } : {}), ...(params.toolBudget ? { toolBudget: resolvedToolBudget.budget ?? params.toolBudget } : {}), ...(initialUsageBudget ? { usageBudget: initialUsageBudget } : {}) } as Details,
 	};
 	};
-	return spawnResultOrPromise instanceof Promise ? spawnResultOrPromise.then(finishSpawnResult) : finishSpawnResult(spawnResultOrPromise);
+	// A runner spawn that rejects is a failed start too: the slot must not outlive it.
+	return spawnResultOrPromise instanceof Promise
+		? spawnResultOrPromise.then(finishSpawnResult, (error: unknown) => { treeSlot?.release(); return formatAsyncStartError("single", `Failed to start async ${"single"} '${id}': ${error instanceof Error ? error.message : String(error)}`); })
+		: finishSpawnResult(spawnResultOrPromise);
 }

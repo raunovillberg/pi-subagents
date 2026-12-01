@@ -2198,14 +2198,16 @@ export async function runSync(
 	options: RunSyncOptions,
 ): Promise<SingleResult> {
 	// Tree concurrency: the child claims a slot of its own; the run blocking on it yields its own meanwhile.
-	const treeSlot = options.treeConcurrency && options.runId
-		? await acquireTreeSlot(validateTreeConcurrencyDescriptor(options.treeConcurrency), { runId: options.runId, kind: "foreground", signal: options.signal })
-		: undefined;
+	// Tree concurrency: the run blocking on this child yields its own slot first, then the child claims its own.
 	const parentSlot = options.childRuntime?.treeConcurrency && options.childRuntime.runId
 		? treeSlotHandle(validateTreeConcurrencyDescriptor(options.childRuntime.treeConcurrency), options.childRuntime.runId)
 		: undefined;
-	const releaseParent = parentSlot && treeSlot ? yieldTreeSlotWhileBlocked(parentSlot) : undefined;
+	const releaseParent = parentSlot && options.treeConcurrency && options.runId ? yieldTreeSlotWhileBlocked(parentSlot) : undefined;
+	let treeSlot: TreeSlotHandle | undefined;
 	try {
+		treeSlot = options.treeConcurrency && options.runId
+			? await acquireTreeSlot(validateTreeConcurrencyDescriptor(options.treeConcurrency), { runId: options.runId, kind: "foreground", signal: options.signal })
+			: undefined;
 		return await runSyncBody(runtimeCwd, agents, agentName, task, options, treeSlot);
 	} finally {
 		releaseParent?.();

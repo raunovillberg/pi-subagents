@@ -238,10 +238,11 @@ export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, c
 			slot.yield();
 		});
 		pi.on("turn_start", async (_event, ctx) => {
+			// Pi swallows a listener's throw and runs the turn regardless: a broken pool is reported, never thrown.
 			try {
 				await slot.resume({ kind: "runner", signal: ctx.signal });
 			} catch (error) {
-				if (!(error instanceof TreeSlotAbortedError)) throw error;
+				if (!(error instanceof TreeSlotAbortedError)) ctx.ui.notify(`Tree concurrency: this run continues uncounted — ${error instanceof Error ? error.message : String(error)}`, "warning");
 			}
 		});
 	}

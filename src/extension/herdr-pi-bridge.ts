@@ -179,7 +179,7 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		try {
 			await ownTreeSlot()?.resume({ kind: "placed", signal: ctx.signal });
 		} catch (error) {
-			if (!(error instanceof TreeSlotAbortedError)) throw error;
+			if (!(error instanceof TreeSlotAbortedError)) ctx.ui.notify(`Tree concurrency: this pane continues uncounted — ${error instanceof Error ? error.message : String(error)}`, "warning");
 		}
 	});
 	on("agent_settled", (_event, ctx) => { ownTreeSlot()?.yield(); const requestId = activeRequestId; send({ type: "settled", requestId, nativeSessionId, idle: ctx.isIdle(), pending: ctx.hasPendingMessages(), finalAssistant, finalGit: gitEvidence(process.cwd()) }); if (ctx.isIdle() && !ctx.hasPendingMessages()) activeRequestId = undefined; });
@@ -211,7 +211,14 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 						pi.setActiveTools(resolved.tools); const acknowledged = context ? pi.getActiveTools() : []; const missing = resolved.tools.filter((tool) => !acknowledged.includes(tool)), extra = acknowledged.filter((tool) => !resolved.tools.includes(tool));
 						if (missing.length || extra.length) throw new Error(`Remote Pi did not apply the resolved active-tool set exactly (${[...(missing.length ? [`not available: ${missing.join(", ")}`] : []), ...(extra.length ? [`unexpected: ${extra.join(", ")}`] : [])].join("; ")}).`);
 						// This run's tree concurrency slot: claimed by its launcher, held by this pane, yielded while idle.
-						if (resources.treeConcurrency) void attachOwnTreeSlot(validateTreeConcurrencyDescriptor(resources.treeConcurrency), runId, "placed").catch(() => undefined);
+						if (resources.treeConcurrency) {
+							void attachOwnTreeSlot(validateTreeConcurrencyDescriptor(resources.treeConcurrency), runId, "placed").catch((error: unknown) => {
+								// Never silent: an unattached pane cannot yield, so the failure is shown in the pane and the log.
+								const message = `Tree concurrency: this pane continues uncounted — ${error instanceof Error ? error.message : String(error)}`;
+								console.error(message);
+								context?.ui?.notify(message, "warning");
+							});
+						}
 						configured = true; send({ type: "configured", requestId: frame.requestId, nativeSessionId, agent: resolved.agent, skills: resolved.skills, model: context?.model?.provider && context.model.id ? `${context.model.provider}/${context.model.id}` : undefined, thinkingLevel: pi.getThinkingLevel?.(), tools: acknowledged }); continue;
 					}
 					if (frame.type !== "prepare" || typeof frame.requestId !== "string" || pending.has(frame.requestId) || !configured) throw new Error("Invalid, duplicate, or unconfigured bridge request.");
