@@ -9,6 +9,7 @@
  */
 import * as fs from "node:fs";
 import type { TreeConcurrencyDescriptor } from "../background/tree-concurrency.ts";
+import type { PlacedPiBoundary } from "./herdr-pi-boundary.ts";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -67,7 +68,8 @@ export interface ChildSessionLaunch {
 	/** Process-local provider source owned by the invoking foreground parent. */
 	parentProviderRegistry?: ParentProviderRegistry;
 	/** Logical names resolved only by the remote ambient package, plus the parent's acceptance instructions, which no remote file holds. */
-	remoteResources?: { agent: string; skills?: string[]; toolCeiling?: string[]; reads?: string[] | false; acceptancePrompt?: string; treeConcurrency?: TreeConcurrencyDescriptor };
+	/** Logical resources a pane-native Pi resolves on its own machine; `boundary` and `treeSlotRunId` only for a fan-out child placed on this machine. */
+	remoteResources?: { agent: string; skills?: string[]; toolCeiling?: string[]; reads?: string[] | false; acceptancePrompt?: string; treeConcurrency?: TreeConcurrencyDescriptor; boundary?: PlacedPiBoundary; treeSlotRunId?: string };
 	storage: ChildSessionStorage;
 	/** The launching session's file, recorded as the new child session's `parentSession` header like Pi's forks. */
 	parentSessionFile?: string;

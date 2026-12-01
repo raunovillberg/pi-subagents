@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { TreeSlotAbortedError, treeSlotHandle, validateTreeConcurrencyDescriptor, yieldTreeSlotWhileBlocked } from "../runs/background/tree-concurrency.ts";
+import { ownTreeSlot, TreeSlotAbortedError, treeSlotHandle, validateTreeConcurrencyDescriptor, yieldTreeSlotWhileBlocked } from "../runs/background/tree-concurrency.ts";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -147,7 +147,9 @@ function startNestedControlInboxListener(pi: ExtensionAPI, state: SubagentState,
 }
 
 /** Register delegation and supervisor replies for fanout-authorized children. */
-export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, childConfig: ChildRuntimeConfig): void {
+export interface FanoutChildSessionContext { sessionManager?: { getSessionId?(): string | undefined } }
+
+export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, childConfig: ChildRuntimeConfig, options: { startedContext?: FanoutChildSessionContext } = {}): void {
 	if (!childConfig.fanoutChild) return;
 
 	const globalStore = globalThis as Record<string, unknown>;
@@ -212,8 +214,11 @@ export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, c
 	});
 
 	const disabledFeatures = resolveDisabledFeatureSurface(config);
-	// Tree concurrency: this run's own claim, yielded while it is idle or blocked on a nested launch.
-	const slot = childConfig.treeConcurrency && childConfig.runId ? treeSlotHandle(validateTreeConcurrencyDescriptor(childConfig.treeConcurrency), childConfig.runId) : undefined;
+	// Tree concurrency: this run's own claim, yielded while it is idle or blocked on a nested launch. A process that
+	// already attached one (the runner bootstrap, a pane's bridge) lends it here: one handle per run, never two.
+	const slot = childConfig.treeConcurrency && childConfig.runId
+		? ownTreeSlot() ?? treeSlotHandle(validateTreeConcurrencyDescriptor(childConfig.treeConcurrency), childConfig.runId)
+		: undefined;
 	const { tool } = createGuidedSubagentTool(pi, {
 		guide: async (ctx) => buildGuide(discoverAgents(ctx.cwd, "both", ctx.model?.provider).agents, { canLaunch: true, child: true, disabled: disabledFeatures }),
 		flatten: (params) => flattenSubagentToolOptions(params, disabledFeatures),
@@ -252,10 +257,11 @@ export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, c
 		if (info.id && info.asyncDir && info.sessionId === state.currentSessionId) bridgeSweeper.track(info.id, info.asyncDir);
 	});
 	let unsubscribeAsyncStarted: (() => void) | undefined;
-	pi.on("session_start", (_event, ctx) => {
+	// A pane's bridge registers this extension after its session already started, and hands that session's context over.
+	const startSession = (ctx: FanoutChildSessionContext) => {
 		if (!pi.getAllTools().some(tool => tool.name === "subagent")) return;
 		// Downward asks belong to this coordinator, not its parent or persisted session file.
-		state.supervisorOwnerSessionId = ctx.sessionManager.getSessionId() || null;
+		state.supervisorOwnerSessionId = ctx.sessionManager?.getSessionId?.() || null;
 		unsubscribeAsyncStarted = pi.events.on(SUBAGENT_ASYNC_STARTED_EVENT, (payload: unknown) => {
 			const info = payload as AsyncStartedEvent;
 			if (!info.id || !info.asyncDir || info.sessionId !== state.currentSessionId) return;
@@ -265,7 +271,9 @@ export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, c
 		});
 		supervisorChannel.start();
 		supervisorChannel.activateTransport();
-	});
+	};
+	pi.on("session_start", (_event, ctx) => startSession(ctx as FanoutChildSessionContext));
+	if (options.startedContext) startSession(options.startedContext);
 	pi.on("session_shutdown", () => {
 		unsubscribeAsyncStarted?.();
 		unsubscribeBridgeStarted?.();

@@ -1,5 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { TreeSlotAbortedError, attachOwnTreeSlot, ownTreeSlot, validateTreeConcurrencyDescriptor } from "../runs/background/tree-concurrency.ts";
+import { setOwnTreeSlot, TreeSlotAbortedError, treeSlotHandle, ownTreeSlot, validateTreeConcurrencyDescriptor } from "../runs/background/tree-concurrency.ts";
+import type { ChildRuntimeConfig } from "../runs/shared/child-runtime-config.ts";
+import { parsePlacedPiBoundary, parsePlacedTreeSlotRunId, placedFanoutChildRuntime, type PlacedPiBoundary } from "../runs/shared/herdr-pi-boundary.ts";
+import { resolveNestedRoute } from "../runs/shared/nested-events.ts";
+import registerFanoutChildSubagentExtension from "./fanout-child.ts";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
@@ -65,7 +69,7 @@ function boundedMessage(message: AgentMessage): AgentMessage {
 	return { ...kept, ...(typeof record.errorMessage === "string" ? { errorMessage: record.errorMessage.slice(0, 4096) } : {}), content: [{ type: "text", text: omittedText("This message", Buffer.byteLength(JSON.stringify(message))) }] } as AgentMessage;
 }
 
-export function resolveRemoteHerdrResources(cwd: string, resources: { agent: string; skills?: string[]; toolCeiling?: string[]; reads?: string[] | false }, remoteDefaultTools: string[] = []): { agent: string; skills: string[]; tools: string[]; systemPrompt: string; inheritProjectContext: boolean; inheritGlobalContext: boolean; inheritSkills: boolean } {
+export function resolveRemoteHerdrResources(cwd: string, resources: { agent: string; skills?: string[]; toolCeiling?: string[]; reads?: string[] | false }, remoteDefaultTools: string[] = [], options: { delegate?: boolean } = {}): { agent: string; skills: string[]; tools: string[]; systemPrompt: string; inheritProjectContext: boolean; inheritGlobalContext: boolean; inheritSkills: boolean } {
 	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(resources.agent) || resources.skills?.some((name) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(name)) || resources.toolCeiling?.some((name) => !/^[A-Za-z0-9_-]{1,64}$/u.test(name)) || (resources.reads !== undefined && resources.reads !== false && (!Array.isArray(resources.reads) || resources.reads.some((name) => typeof name !== "string")))) throw new Error("Remote logical resource names are invalid.");
 	const discovered = discoverAgents(cwd, "both").agents.filter((agent) => agent.name === resources.agent || agent.aliases?.includes(resources.agent));
 	if (discovered.length !== 1) throw new Error(`Remote agent '${resources.agent}' was not found unambiguously in ${cwd}.`);
@@ -76,6 +80,13 @@ export function resolveRemoteHerdrResources(cwd: string, resources: { agent: str
 	const systemPrompt = appendAgentRefinementOverlay(`${agent.systemPrompt}${buildAgentMemoryInjection(agent, cwd)}${skillPrompt ? `\n\n${skillPrompt}` : ""}${readPaths.length ? `\n\n[Read from: ${readPaths.join(", ")}]` : ""}`, { cwd, agentName: agent.name });
 	assertNoToolModifierEntries(agent.name, agent.tools ?? []);
 	const denied = new Set(agent.excludeTools ?? []); const tools = (agent.tools === undefined ? remoteDefaultTools : agent.tools).filter((tool) => !denied.has(tool) && (!resources.toolCeiling || resources.toolCeiling.includes(tool))); if (agent.tools === undefined && !tools.length) throw new Error(`Remote agent '${agent.name}' resolved no default active tools within the inherited ceiling.`);
+	// A fan-out child placed on this machine delegates through the child-boundary subagent tool the bridge registers
+	// after this; it is active only where the agent may delegate at all, and only under its ceiling.
+	if (options.delegate && !tools.includes("subagent")) {
+		if (denied.has("subagent") || (agent.tools !== undefined && !agent.tools.includes("subagent"))) throw new Error(`Remote agent '${agent.name}' excludes the subagent tool, so it cannot be placed as a fan-out child.`);
+		if (resources.toolCeiling && !resources.toolCeiling.includes("subagent")) throw new Error(`Remote agent '${agent.name}' is placed as a fan-out child under a tool ceiling without the subagent tool.`);
+		tools.push("subagent");
+	}
 	return { agent: agent.name, skills: names, tools, systemPrompt, inheritProjectContext: agent.inheritProjectContext, inheritGlobalContext: agent.inheritGlobalContext, inheritSkills: agent.inheritSkills };
 }
 
@@ -96,6 +107,8 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 	let activeRequestId: string | undefined;
 	let resolvedSystemPrompt: string | undefined;
 	let resolvedContextPolicy: { agent: string; inheritProjectContext: boolean; inheritGlobalContext: boolean; inheritSkills: boolean } | undefined;
+	// A fan-out child's nesting contract; once set, the child-boundary subagent tool owns this pane's tree slot (yield, resume).
+	let boundary: PlacedPiBoundary | undefined;
 	let configured = false;
 	const pending = new Map<string, PendingRequest>();
 	const supervisor = new Map<string, { reason: "need_decision" | "interview_request" | "progress_update"; resolve(answer: string): void; reject(error: Error): void }>();
@@ -151,7 +164,7 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		// prompt, as for local children. Cleared before event.systemPrompt renders from these options.
 		const options = event.systemPromptOptions as { appendSystemPrompt?: unknown } | undefined;
 		if (typeof options?.appendSystemPrompt === "string") options.appendSystemPrompt = "";
-		return resolvedSystemPrompt && resolvedContextPolicy ? { systemPrompt: `${rewriteSubagentPrompt(typeof event.systemPrompt === "string" ? event.systemPrompt : "", { inheritProjectContext: resolvedContextPolicy.inheritProjectContext, inheritGlobalContext: resolvedContextPolicy.inheritGlobalContext, inheritSkills: resolvedContextPolicy.inheritSkills })}\n\n<active_agent name=${JSON.stringify(resolvedContextPolicy.agent)}/>\n\n${resolvedSystemPrompt}` } : undefined;
+		return resolvedSystemPrompt && resolvedContextPolicy ? { systemPrompt: `${rewriteSubagentPrompt(typeof event.systemPrompt === "string" ? event.systemPrompt : "", { inheritProjectContext: resolvedContextPolicy.inheritProjectContext, inheritGlobalContext: resolvedContextPolicy.inheritGlobalContext, inheritSkills: resolvedContextPolicy.inheritSkills, fanoutChild: Boolean(boundary) })}\n\n<active_agent name=${JSON.stringify(resolvedContextPolicy.agent)}/>\n\n${resolvedSystemPrompt}` } : undefined;
 	});
 	on("session_start", (_event, ctx) => {
 		if (claims.has(runDir)) return;
@@ -176,13 +189,14 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 	on("tool_execution_start", (event) => send({ type: "event", requestId: activeRequestId, event: { type: "tool_execution_start", toolCallId: event.toolCallId, toolName: event.toolName, args: boundedToolArgs(event.args) }, nativeSessionId }));
 	on("tool_execution_end", (event) => send({ type: "event", requestId: activeRequestId, event: { type: "tool_execution_end", toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError }, nativeSessionId }));
 	pi.on("turn_start", async (_event, ctx) => {
+		if (boundary) return;
 		try {
 			await ownTreeSlot()?.resume({ kind: "placed", signal: ctx.signal });
 		} catch (error) {
 			if (!(error instanceof TreeSlotAbortedError)) ctx.ui.notify(`Tree concurrency: this pane continues uncounted — ${error instanceof Error ? error.message : String(error)}`, "warning");
 		}
 	});
-	on("agent_settled", (_event, ctx) => { ownTreeSlot()?.yield(); const requestId = activeRequestId; send({ type: "settled", requestId, nativeSessionId, idle: ctx.isIdle(), pending: ctx.hasPendingMessages(), finalAssistant, finalGit: gitEvidence(process.cwd()) }); if (ctx.isIdle() && !ctx.hasPendingMessages()) activeRequestId = undefined; });
+	on("agent_settled", (_event, ctx) => { if (!boundary) ownTreeSlot()?.yield(); const requestId = activeRequestId; send({ type: "settled", requestId, nativeSessionId, idle: ctx.isIdle(), pending: ctx.hasPendingMessages(), finalAssistant, finalGit: gitEvidence(process.cwd()) }); if (ctx.isIdle() && !ctx.hasPendingMessages()) activeRequestId = undefined; });
 	on("session_shutdown", () => { if (!claimed) return; claimed = false; try { ownTreeSlot()?.release(); } catch {} claims.delete(runDir); server.close(); client?.destroy(); try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} });
 
 	const server = net.createServer((socket) => {
@@ -197,28 +211,50 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 					if (frame.type === "supervisor-delivered" && typeof frame.requestId === "string") { const entry = supervisor.get(frame.requestId); if (!entry || entry.reason !== "progress_update") throw new Error("Unknown supervisor delivery acknowledgement."); supervisor.delete(frame.requestId); entry.resolve("delivered"); continue; }
 					if (frame.type === "configure") {
 						if (configured || typeof frame.requestId !== "string" || !frame.resources || typeof frame.resources !== "object") throw new Error("Invalid or duplicate bridge configuration.");
-						const resources = frame.resources as { agent?: unknown; skills?: unknown; toolCeiling?: unknown; reads?: unknown; acceptancePrompt?: unknown; treeConcurrency?: unknown };
+						const resources = frame.resources as { agent?: unknown; skills?: unknown; toolCeiling?: unknown; reads?: unknown; acceptancePrompt?: unknown; treeConcurrency?: unknown; boundary?: unknown; treeSlotRunId?: unknown };
+						const boundaryResource = resources.boundary === undefined ? undefined : parsePlacedPiBoundary(resources.boundary);
+						const treeSlotRunId = parsePlacedTreeSlotRunId(resources.treeSlotRunId);
+						if (treeSlotRunId && !resources.treeConcurrency) throw new Error("Placed child tree slot run id arrived without a tree pool.");
 						const invalidSkills = resources.skills !== undefined && (!Array.isArray(resources.skills) || resources.skills.some((name) => typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(name)));
 						const invalidReads = resources.reads !== undefined && resources.reads !== false && (!Array.isArray(resources.reads) || resources.reads.some((name) => typeof name !== "string"));
 						if (typeof resources.agent !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(resources.agent) || invalidSkills || invalidReads) throw new Error("Remote logical resource names are invalid.");
 						const acceptancePrompt = resources.acceptancePrompt;
 						if (acceptancePrompt !== undefined && (typeof acceptancePrompt !== "string" || Buffer.byteLength(acceptancePrompt) > HERDR_PI_MAX_ACCEPTANCE_PROMPT_BYTES)) throw new Error("Bridge acceptance instructions are invalid or too large.");
-						const resolved = resolveRemoteHerdrResources(process.cwd(), { agent: resources.agent, ...(resources.skills ? { skills: resources.skills as string[] } : {}), ...(resources.toolCeiling ? { toolCeiling: resources.toolCeiling as string[] } : {}), ...(resources.reads !== undefined ? { reads: resources.reads as string[] | false } : {}) }, context ? pi.getActiveTools() : []); resolvedContextPolicy = resolved;
+						const resolved = resolveRemoteHerdrResources(process.cwd(), { agent: resources.agent, ...(resources.skills ? { skills: resources.skills as string[] } : {}), ...(resources.toolCeiling ? { toolCeiling: resources.toolCeiling as string[] } : {}), ...(resources.reads !== undefined ? { reads: resources.reads as string[] | false } : {}) }, context ? pi.getActiveTools() : [], { delegate: Boolean(boundaryResource) }); resolvedContextPolicy = resolved;
 						// Appended after the remote agent's own prompt, as a local child's system prompt carries it.
 						resolvedSystemPrompt = acceptancePrompt ? `${resolved.systemPrompt}\n${acceptancePrompt}` : resolved.systemPrompt;
 						// A local child gets watchdog_diff from the prompt runtime, which a placed child never loads.
 						if (resolved.tools.includes(WATCHDOG_DIFF_TOOL_NAME) && !pi.getAllTools().some((tool) => tool.name === WATCHDOG_DIFF_TOOL_NAME)) pi.registerTool(createWatchdogDiffTool(captureWatchdogDiffBaseline(process.cwd()), { workingTreeAtLaunch: true }));
-						pi.setActiveTools(resolved.tools); const acknowledged = context ? pi.getActiveTools() : []; const missing = resolved.tools.filter((tool) => !acknowledged.includes(tool)), extra = acknowledged.filter((tool) => !resolved.tools.includes(tool));
-						if (missing.length || extra.length) throw new Error(`Remote Pi did not apply the resolved active-tool set exactly (${[...(missing.length ? [`not available: ${missing.join(", ")}`] : []), ...(extra.length ? [`unexpected: ${extra.join(", ")}`] : [])].join("; ")}).`);
-						// This run's tree concurrency slot: claimed by its launcher, held by this pane, yielded while idle.
+						// This run's tree concurrency slot: claimed by its launcher under the async run id, held by this pane, yielded
+						// while idle. The handle is this process's own from here on, so the child boundary below lends it.
 						if (resources.treeConcurrency) {
-							void attachOwnTreeSlot(validateTreeConcurrencyDescriptor(resources.treeConcurrency), runId, "placed").catch((error: unknown) => {
-								// Never silent: an unattached pane cannot yield, so the failure is shown in the pane and the log.
+							const slot = treeSlotHandle(validateTreeConcurrencyDescriptor(resources.treeConcurrency), treeSlotRunId ?? runId);
+							setOwnTreeSlot(slot);
+							void slot.attachSelf("placed").catch((error: unknown) => {
+								// An attach still waiting when the pane closes is released, not failed; anything else is never
+								// silent: an unattached pane cannot yield, so the failure is shown in the pane and the log.
+								if (error instanceof TreeSlotAbortedError) return;
 								const message = `Tree concurrency: this pane continues uncounted — ${error instanceof Error ? error.message : String(error)}`;
 								console.error(message);
 								context?.ui?.notify(message, "warning");
 							});
 						}
+						// A fan-out child placed on this machine: the same child-boundary subagent tool a headless fan-out
+						// child gets, with its nesting contract; its own nested launches are headless and stay in this tree's pool.
+						if (boundaryResource) {
+							if (!context) throw new Error("A placed fan-out child was configured before its session started.");
+							const childRuntime: ChildRuntimeConfig = placedFanoutChildRuntime({ boundary: boundaryResource, runId: treeSlotRunId ?? runId, agent: resolved.agent, cwd: process.cwd(), ...(resources.treeConcurrency ? { treeConcurrency: validateTreeConcurrencyDescriptor(resources.treeConcurrency) } : {}) });
+							registerFanoutChildSubagentExtension(pi, childRuntime, { startedContext: context });
+							boundary = boundaryResource;
+							// The route's sink and inbox live under this machine's subagent temp root; a pane drawn by a server
+							// with another TMPDIR could not see them, and its nested runs would go unprojected. Said, not hidden.
+							if (boundaryResource.nestedRoute) {
+								try { resolveNestedRoute(boundaryResource.nestedRoute); }
+								catch (error) { context.ui?.notify(`This pane cannot see the root's nested event route (temp root differs?): its nested runs will not be projected — ${error instanceof Error ? error.message : String(error)}`, "warning"); }
+							}
+						}
+						pi.setActiveTools(resolved.tools); const acknowledged = context ? pi.getActiveTools() : []; const missing = resolved.tools.filter((tool) => !acknowledged.includes(tool)), extra = acknowledged.filter((tool) => !resolved.tools.includes(tool));
+						if (missing.length || extra.length) throw new Error(`Remote Pi did not apply the resolved active-tool set exactly (${[...(missing.length ? [`not available: ${missing.join(", ")}`] : []), ...(extra.length ? [`unexpected: ${extra.join(", ")}`] : [])].join("; ")}).`);
 						configured = true; send({ type: "configured", requestId: frame.requestId, nativeSessionId, agent: resolved.agent, skills: resolved.skills, model: context?.model?.provider && context.model.id ? `${context.model.provider}/${context.model.id}` : undefined, thinkingLevel: pi.getThinkingLevel?.(), tools: acknowledged }); continue;
 					}
 					if (frame.type !== "prepare" || typeof frame.requestId !== "string" || pending.has(frame.requestId) || !configured) throw new Error("Invalid, duplicate, or unconfigured bridge request.");
