@@ -1886,6 +1886,7 @@ function externalRunnerControlError(asyncDir: string, action: "steer" | "resume"
 async function resumeExternalJobFollowUp(input: {
 	target: AsyncResumeSourceTarget;
 	followUp: string;
+	signal?: AbortSignal;
 	requestedTimeout: Pick<SubagentParamsLike, "timeoutMs" | "maxRuntimeMs">;
 	baseAgentConfig: AgentConfig;
 	effectiveCwd: string;
@@ -1979,6 +1980,7 @@ async function resumeExternalJobFollowUp(input: {
 			childRuntime: input.deps.childRuntime,
 
 			treeConcurrencyLimit: input.deps.config.treeConcurrencyLimit,
+			signal: input.signal,
 			projectTrusted: sessionProjectTrust(input.ctx),
 		}),
 		cwd: input.effectiveCwd,
@@ -2196,6 +2198,7 @@ async function resumeAsyncRun(input: {
 		const resumed = await resumeExternalJobFollowUp({
 			target,
 			followUp,
+			signal: input.signal,
 			requestedTimeout: { timeoutMs: input.params.timeoutMs, maxRuntimeMs: input.params.maxRuntimeMs },
 			baseAgentConfig,
 			effectiveCwd,

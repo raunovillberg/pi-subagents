@@ -140,14 +140,6 @@ export async function runConfiguredSubagent(rawConfig: unknown, options: RunnerB
 	};
 	process.once("exit", releaseOnExit);
 	try {
-		if (config.treeConcurrency) {
-			try {
-				treeSlot = await attachOwnTreeSlot(validateTreeConcurrencyDescriptor(config.treeConcurrency), config.id, "runner");
-			} catch (error) {
-				// Reported, never fatal: the run continues, uncounted, and says so.
-				console.error(`Tree concurrency: run '${config.id}' continues uncounted — ${error instanceof Error ? error.message : String(error)}`);
-			}
-		}
 		if (config.launchBarrierToken) {
 			// Behind a launcher the parent only knows the wrapper's pid; report this runner's own identity first.
 			if (config.launcher) writeAtomicJson(startupPath, { state: "identified", token: config.launchBarrierToken, pid: process.pid, pidNamespaceScope: currentPidNamespaceScope() });
@@ -174,6 +166,16 @@ export async function runConfiguredSubagent(rawConfig: unknown, options: RunnerB
 				} catch {
 					// Best effort after commit.
 				}
+			}
+		}
+		// Tree concurrency: after the startup handshake (the launcher waits for it under a timeout), so a run
+		// that has to wait for its slot here is already known to its launcher and is never killed for waiting.
+		if (config.treeConcurrency) {
+			try {
+				treeSlot = await attachOwnTreeSlot(validateTreeConcurrencyDescriptor(config.treeConcurrency), config.id, "runner");
+			} catch (error) {
+				// Reported, never fatal: the run continues, uncounted, and says so.
+				console.error(`Tree concurrency: run '${config.id}' continues uncounted — ${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
 		if (lease) {

@@ -481,10 +481,26 @@ describe("tree concurrency round-2 fixes", () => {
 		// Acquired a day ago, alive holder: kept (liveness is alive, so the age rule does not apply at all).
 		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf-8")), acquiredAt: Date.now() - 25 * 60 * 60_000 }));
 		assert.equal((await treeConcurrencySnapshot(descriptor)).active, 1);
-		// Unknown since a day ago (a holder in another namespace, never checkable): reclaimed.
-		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf-8")), holder: { pid: process.pid, pidNamespaceScope: "container:other", startedAt: "x" }, unknownSince: Date.now() - 25 * 60 * 60_000 }));
+		// A holder in another namespace, never checkable: unknown, kept, and the first observation is stamped on the claim.
+		const { unknownSince: _dropped, ...withoutStamp } = JSON.parse(fs.readFileSync(file, "utf-8")) as { unknownSince?: number };
+		fs.writeFileSync(file, JSON.stringify({ ...withoutStamp, holder: { pid: process.pid, pidNamespaceScope: "container:other", startedAt: "x" } }));
+		assert.equal((await treeConcurrencySnapshot(descriptor)).active, 1, "kept while unknown");
+		const stamped = JSON.parse(fs.readFileSync(file, "utf-8")) as { unknownSince?: number };
+		assert.equal(typeof stamped.unknownSince, "number", "the day window starts at the first unknown observation, not at acquisition");
+		// Unknown since a day ago: reclaimed.
+		fs.writeFileSync(file, JSON.stringify({ ...stamped, unknownSince: Date.now() - 25 * 60 * 60_000 }));
 		assert.equal((await treeConcurrencySnapshot(descriptor)).active, 0);
 		claim.release();
+	});
+
+	it("a ticket whose waiter died in another pid namespace holds the FIFO head for at most a day", async () => {
+		const descriptor = await pool(1);
+		const tickets = path.join(descriptor.directory, "tickets");
+		const ghost = (enqueuedAt: number) => fs.writeFileSync(path.join(tickets, "ghost.json"), JSON.stringify({ version: 1, ticketId: "ghost", sequence: 1, runId: "ghost", purpose: "start", enqueuedAt, waiter: { pid: deadPid(), pidNamespaceScope: "container:other", startedAt: "x" } }));
+		ghost(Date.now() - 60_000);
+		assert.equal((await treeConcurrencySnapshot(descriptor)).queued, 1, "an unknowable waiter an hour old is given the benefit of the doubt");
+		ghost(Date.now() - 25 * 60 * 60_000);
+		assert.equal((await treeConcurrencySnapshot(descriptor)).queued, 0, "a day old, it is swept");
 	});
 
 	it("a lock left by a dead owner of unknown liveness (another pid namespace) goes stale after a minute", async () => {

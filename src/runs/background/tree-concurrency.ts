@@ -109,7 +109,7 @@ export interface TreeSlotHandle {
 	 * From inside the run's process, under the lock: becomes the holder of the run's claim, keeping its
 	 * state — a yielded claim stays yielded and takes its turn at the next turn_start. Needs a claim.
 	 */
-	attachSelf(kind?: TreeSlotKind): Promise<void>;
+	attachSelf(kind?: TreeSlotKind, options?: { signal?: AbortSignal }): Promise<void>;
 	/** Lock-free: removes the claim and any tickets of the run, and aborts an admission still waiting. */
 	release(): boolean;
 	/** Active -> yielded, lock-free: the run waits on its children and stops counting against the limit. */
@@ -262,7 +262,7 @@ function validateDirectory(directory: string): string {
 function readTreeSlotClaim(directory: string, runId: string): TreeSlotClaim | undefined {
 	const parsed = readJson(claimPath(directory, runId));
 	return isRecord(parsed) && parsed.version === 1 && parsed.runId === runId && parseRecordedPid(parsed.launcher) && (parsed.state === "active" || parsed.state === "yielded")
-		&& (parsed.unknownSince === undefined || Number.isFinite(parsed.unknownSince))
+		&& (parsed.holder === undefined || parseRecordedPid(parsed.holder) !== undefined) && (parsed.unknownSince === undefined || Number.isFinite(parsed.unknownSince))
 		? (parsed as unknown as TreeSlotClaim) : undefined;
 }
 
@@ -463,6 +463,11 @@ export function currentTreeProcessIdentity(): TreeProcessIdentity {
  * one's: the same pid number there is another process.
  */
 export function treeProcessLiveness(identity: TreeProcessIdentity, startKeys: Map<number, string> | undefined = processStartKeys([identity.pid])): PidLiveness {
+	return judgeTreeProcessLiveness(identity, startKeys);
+}
+
+/** The verdict from start times already asked for; `undefined` (no `ps`) never spawns another. */
+function judgeTreeProcessLiveness(identity: TreeProcessIdentity, startKeys: Map<number, string> | undefined): PidLiveness {
 	const liveness = checkRecordedPidLiveness(identity);
 	if (liveness !== "alive" || !identity.startedAt) return liveness;
 	if (!samePidNamespace(identity)) return "unknown";
@@ -471,7 +476,7 @@ export function treeProcessLiveness(identity: TreeProcessIdentity, startKeys: Ma
 }
 
 function claimLiveness(claim: TreeSlotClaim, startKeys: Map<number, string> | undefined): PidLiveness {
-	if (claim.holder) return treeProcessLiveness(claim.holder, startKeys);
+	if (claim.holder) return judgeTreeProcessLiveness(claim.holder, startKeys);
 	// Not yet attached: the launcher keeps the claim only while it lives; a child that did start attaches itself.
 	return checkRecordedPidLiveness(claim.launcher);
 }
@@ -493,16 +498,24 @@ function reclaim(directory: string): void {
 			removeQuietly(claimPath(directory, claim.runId));
 			continue;
 		}
+		// The holder rewrites its claim without the lock (yield, release): re-read right before writing, and never
+		// resurrect a released claim or revert a yield.
+		const writeUnknownSince = (unknownSince: number | undefined) => {
+			const fresh = readTreeSlotClaim(directory, claim.runId);
+			if (fresh && fresh.unknownSince !== unknownSince) writeFileAtomic(claimPath(directory, claim.runId), { ...fresh, unknownSince });
+		};
 		if (liveness === "unknown") {
 			const unknownSince = claim.unknownSince ?? now;
-			if (unknownSince !== claim.unknownSince) writeFileAtomic(claimPath(directory, claim.runId), { ...claim, unknownSince });
+			if (unknownSince !== claim.unknownSince) writeUnknownSince(unknownSince);
 			if (now - unknownSince > UNKNOWN_LIVENESS_MAX_AGE_MS) removeQuietly(claimPath(directory, claim.runId));
 		} else if (claim.unknownSince !== undefined) {
-			writeFileAtomic(claimPath(directory, claim.runId), { ...claim, unknownSince: undefined });
+			writeUnknownSince(undefined);
 		}
 	}
 	for (const ticket of tickets) {
-		if (treeProcessLiveness(ticket.waiter, startKeys) === "dead") removeTicket(directory, ticket.ticketId);
+		// A waiter that died in another pid namespace is unknowable here: its ticket must not hold the FIFO head forever.
+		const liveness = judgeTreeProcessLiveness(ticket.waiter, startKeys);
+		if (liveness === "dead" || (liveness === "unknown" && now - ticket.enqueuedAt > UNKNOWN_LIVENESS_MAX_AGE_MS)) removeTicket(directory, ticket.ticketId);
 	}
 }
 
@@ -567,7 +580,8 @@ function createHandle(descriptor: TreeConcurrencyDescriptor, runId: string): Tre
 			const startedAt = processStartKeys([pid])?.get(pid);
 			writeFileAtomic(claimPath(directory, runId), { ...claim, holder: { pid, ...identityScope(), ...(startedAt ? { startedAt } : {}) }, updatedAt: Date.now() });
 		},
-		async attachSelf(kind: TreeSlotKind = "runner") {
+		async attachSelf(kind: TreeSlotKind = "runner", options: { signal?: AbortSignal } = {}) {
+			const attachSignal = options.signal;
 			// The claim may have been reclaimed between a caller's unlocked read and the lock: then this acquires one,
 			// waiting its turn, and attaches on a later pass — never a run left uncounted for life.
 			for (;;) {
@@ -581,7 +595,7 @@ function createHandle(descriptor: TreeConcurrencyDescriptor, runId: string): Tre
 					return true;
 				}, lifetime.signal);
 				if (attached) return;
-				await resumeHandle({ descriptor, runId, signal: lifetime.signal }, { kind });
+				await resumeHandle({ descriptor, runId, signal: lifetime.signal }, { kind, signal: attachSignal });
 			}
 		},
 		release() {
@@ -629,9 +643,10 @@ async function resumeHandle(target: ResumeTarget, options: { kind?: TreeSlotKind
 	if (target.signal.aborted) controller.abort(target.signal.reason);
 	else target.signal.addEventListener("abort", onAbort, { once: true });
 	const outer = options.signal;
+	const onOuterAbort = () => controller.abort(outer!.reason);
 	if (outer) {
 		if (outer.aborted) controller.abort(outer.reason);
-		else outer.addEventListener("abort", () => controller.abort(outer.reason), { once: true });
+		else outer.addEventListener("abort", onOuterAbort, { once: true });
 	}
 	const signal = controller.signal;
 	let ticket: Ticket | undefined;
@@ -667,6 +682,7 @@ async function resumeHandle(target: ResumeTarget, options: { kind?: TreeSlotKind
 		}
 	} finally {
 		target.signal.removeEventListener("abort", onAbort);
+		outer?.removeEventListener("abort", onOuterAbort);
 		// A waiter that throws or aborts takes its ticket with it: a ghost at the FIFO head would hold the whole tree.
 		if (ticket) removeTicket(directory, ticket.ticketId);
 	}
@@ -696,9 +712,9 @@ export function ownTreeSlot(): TreeSlotHandle | undefined {
  * From inside a run's process: takes over the claim the launcher acquired, or waits for a slot in FIFO order when
  * there is none (a run that outlived its launcher), and makes this process the holder.
  */
-export async function attachOwnTreeSlot(descriptor: TreeConcurrencyDescriptor, runId: string, kind: TreeSlotKind, _options: { signal?: AbortSignal; pollMs?: number } = {}): Promise<TreeSlotHandle> {
+export async function attachOwnTreeSlot(descriptor: TreeConcurrencyDescriptor, runId: string, kind: TreeSlotKind, options: { signal?: AbortSignal } = {}): Promise<TreeSlotHandle> {
 	const handle = createHandle(descriptor, runId);
-	await handle.attachSelf(kind);
+	await handle.attachSelf(kind, options);
 	setOwnTreeSlot(handle);
 	return handle;
 }
