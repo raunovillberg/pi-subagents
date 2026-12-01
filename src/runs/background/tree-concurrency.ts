@@ -69,6 +69,8 @@ export interface TreeSlotClaim {
 	generation: number;
 	/** How long the last admission waited in the queue, when it did. */
 	queuedMs?: number;
+	/** When the holder's liveness was first observed unknown; reclaimed if it stays so for a day. */
+	unknownSince?: number;
 }
 
 interface Ticket {
@@ -78,7 +80,7 @@ interface Ticket {
 	runId: string;
 	purpose: "start" | "resume";
 	enqueuedAt: number;
-	waiter: RecordedPid;
+	waiter: TreeProcessIdentity;
 }
 
 interface PoolFile {
@@ -259,7 +261,9 @@ function validateDirectory(directory: string): string {
 
 function readTreeSlotClaim(directory: string, runId: string): TreeSlotClaim | undefined {
 	const parsed = readJson(claimPath(directory, runId));
-	return isRecord(parsed) && parsed.version === 1 && parsed.runId === runId && parseRecordedPid(parsed.launcher) && (parsed.state === "active" || parsed.state === "yielded") ? (parsed as unknown as TreeSlotClaim) : undefined;
+	return isRecord(parsed) && parsed.version === 1 && parsed.runId === runId && parseRecordedPid(parsed.launcher) && (parsed.state === "active" || parsed.state === "yielded")
+		&& (parsed.unknownSince === undefined || Number.isFinite(parsed.unknownSince))
+		? (parsed as unknown as TreeSlotClaim) : undefined;
 }
 
 function listClaims(directory: string): TreeSlotClaim[] {
@@ -290,7 +294,8 @@ function listTickets(directory: string): Ticket[] {
 		if (!entry.isFile()) continue;
 		const parsed = readJson(path.join(ticketsDir(directory), entry.name));
 		if (isRecord(parsed) && parsed.version === 1 && typeof parsed.ticketId === "string" && typeof parsed.runId === "string"
-			&& (parsed.purpose === "start" || parsed.purpose === "resume") && Number.isFinite(parsed.sequence) && Number.isFinite(parsed.enqueuedAt) && parseRecordedPid(parsed.waiter)) {
+			&& (parsed.purpose === "start" || parsed.purpose === "resume") && Number.isFinite(parsed.sequence) && Number.isFinite(parsed.enqueuedAt) && parseRecordedPid(parsed.waiter)
+			&& (!isRecord(parsed.waiter) || parsed.waiter.startedAt === undefined || typeof parsed.waiter.startedAt === "string")) {
 			tickets.push(parsed as unknown as Ticket);
 		}
 	}
@@ -302,7 +307,7 @@ function enqueueTicket(directory: string, input: { runId: string; purpose: Ticke
 	const parsed = readJson(sequenceFile);
 	const sequence = (isRecord(parsed) && typeof parsed.sequence === "number" && Number.isFinite(parsed.sequence) ? parsed.sequence : 0) + 1;
 	writeFileAtomic(sequenceFile, { sequence });
-	const ticket: Ticket = { version: 1, ticketId: randomUUID(), sequence, runId: input.runId, purpose: input.purpose, enqueuedAt: Date.now(), waiter: currentRecordedPid() };
+	const ticket: Ticket = { version: 1, ticketId: randomUUID(), sequence, runId: input.runId, purpose: input.purpose, enqueuedAt: Date.now(), waiter: currentTreeProcessIdentity() };
 	writeFileAtomic(path.join(ticketsDir(directory), `${ticket.ticketId}.json`), ticket);
 	return ticket;
 }
@@ -334,13 +339,22 @@ function admissionLockOwner(lockPath: string): (RecordedPid & { token?: string }
 
 function admissionLockIsStale(lockPath: string): boolean {
 	const owner = admissionLockOwner(lockPath);
-	if (owner) return checkRecordedPidLiveness(owner) === "dead";
+	if (owner) {
+		const liveness = checkRecordedPidLiveness(owner);
+		if (liveness === "alive") return false;
+		// Dead: stale at once. Unknown (a pid in another namespace): an operation never takes a minute.
+		return liveness === "dead" || lockAgeMs(lockPath) > ADMISSION_LOCK_STALE_MS;
+	}
 	try {
-		return Date.now() - fs.statSync(lockPath).mtimeMs > ADMISSION_LOCK_STALE_MS;
+		return lockAgeMs(lockPath) > ADMISSION_LOCK_STALE_MS;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		throw error;
 	}
+}
+
+function lockAgeMs(lockPath: string): number {
+	return Date.now() - fs.statSync(lockPath).mtimeMs;
 }
 
 function tryTakeLock(lockPath: string, token: string): boolean {
@@ -381,13 +395,26 @@ async function withLock<T>(directory: string, operation: () => T, signal?: Abort
 			}
 		}
 		if (admissionLockIsStale(lockPath)) {
+			// Takeover is check-then-rename: another waiter may have reclaimed the dead lock and re-taken it in
+			// between. Only the lock that was evaluated stale is removed; a live one is put back.
 			const stalePath = path.join(directory, `admission.stale-${randomUUID()}`);
 			try {
 				fs.renameSync(lockPath, stalePath);
-				removeQuietly(stalePath);
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				continue;
 			}
+			const moved = admissionLockOwner(stalePath);
+			if (moved && checkRecordedPidLiveness(moved) === "alive") {
+				try {
+					fs.renameSync(stalePath, lockPath);
+					await sleep(backoffMs(attempt), undefined, { signal }).catch(() => undefined);
+					continue;
+				} catch {
+					// someone else holds the lock now: the moved one is the stale one after all
+				}
+			}
+			removeQuietly(stalePath);
 			continue;
 		}
 		await sleep(backoffMs(attempt), undefined, { signal }).catch(() => undefined);
@@ -398,11 +425,15 @@ async function withLock<T>(directory: string, operation: () => T, signal?: Abort
 // Liveness
 // ---------------------------------------------------------------------------------------
 
-/** Start times of every pid in one `ps` run, under the C locale so the format never drifts; undefined when `ps` is unavailable. */
-function processStartKeys(): Map<number, string> | undefined {
-	if (process.platform === "win32") return undefined;
+/**
+ * Start times of the given pids in one `ps` run, under the C locale so the format never drifts; undefined when
+ * `ps` is unavailable. Only the pool's pids are asked for: listing every process costs ten times more.
+ */
+function processStartKeys(pids: Iterable<number>): Map<number, string> | undefined {
+	const wanted = [...new Set(pids)].filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+	if (process.platform === "win32" || !wanted.length) return new Map();
 	try {
-		const output = execFileSync("ps", ["-axo", "pid=,lstart="], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000, env: { ...process.env, LC_ALL: "C", LANG: "C" } });
+		const output = execFileSync("ps", ["-o", "pid=,lstart=", "-p", wanted.join(",")], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000, killSignal: "SIGKILL", env: { ...process.env, LC_ALL: "C", LANG: "C" } });
 		const keys = new Map<number, string>();
 		for (const line of output.split("\n")) {
 			const match = /^\s*(\d+)\s+(.+?)\s*$/u.exec(line);
@@ -414,16 +445,27 @@ function processStartKeys(): Map<number, string> | undefined {
 	}
 }
 
+/** Whether a start time recorded by `identity` can be compared here at all: only within one pid namespace. */
+function samePidNamespace(identity: RecordedPid): boolean {
+	const here = currentRecordedPid().pidNamespaceScope;
+	return identity.pidNamespaceScope === here;
+}
+
 /** The current process as a holder identity. */
 export function currentTreeProcessIdentity(): TreeProcessIdentity {
-	const startedAt = processStartKeys()?.get(process.pid);
+	const startedAt = processStartKeys([process.pid])?.get(process.pid);
 	return { ...currentRecordedPid(), ...(startedAt ? { startedAt } : {}) };
 }
 
-/** Dead, or alive with the same start time; a `ps` that cannot answer makes the start-time check "unknown". */
-export function treeProcessLiveness(identity: TreeProcessIdentity, startKeys = processStartKeys()): PidLiveness {
+/**
+ * Dead, or alive with the same start time. A `ps` that cannot answer makes the start-time check "unknown", and a
+ * start time recorded in another pid namespace (a container sharing the temp root) is never compared with this
+ * one's: the same pid number there is another process.
+ */
+export function treeProcessLiveness(identity: TreeProcessIdentity, startKeys: Map<number, string> | undefined = processStartKeys([identity.pid])): PidLiveness {
 	const liveness = checkRecordedPidLiveness(identity);
 	if (liveness !== "alive" || !identity.startedAt) return liveness;
+	if (!samePidNamespace(identity)) return "unknown";
 	if (!startKeys) return "unknown";
 	return startKeys.get(identity.pid) === identity.startedAt ? "alive" : "dead";
 }
@@ -434,20 +476,33 @@ function claimLiveness(claim: TreeSlotClaim, startKeys: Map<number, string> | un
 	return checkRecordedPidLiveness(claim.launcher);
 }
 
-/** Under the lock: drops dead claims and tickets, and claims whose liveness stayed unknown for a day. */
+/**
+ * Under the lock: drops dead claims and tickets, and claims whose liveness stayed unknown for a day. "Stays
+ * unknown" is timed from the first observation, recorded on the claim — one failed `ps` reclaims nothing.
+ */
 function reclaim(directory: string): void {
 	const claims = listClaims(directory);
-	if (!claims.length && !listTickets(directory).length) return;
-	const startKeys = processStartKeys();
+	const tickets = listTickets(directory);
+	if (!claims.length && !tickets.length) return;
+	const asked = [...claims.map((claim) => claim.holder), ...tickets.map((ticket) => ticket.waiter)].filter((identity): identity is TreeProcessIdentity => !!identity?.startedAt);
+	const startKeys = asked.length ? processStartKeys(asked.map((identity) => identity.pid)) : new Map<number, string>();
 	const now = Date.now();
 	for (const claim of claims) {
 		const liveness = claimLiveness(claim, startKeys);
-		if (liveness === "dead" || (liveness === "unknown" && now - claim.acquiredAt > UNKNOWN_LIVENESS_MAX_AGE_MS)) {
+		if (liveness === "dead") {
 			removeQuietly(claimPath(directory, claim.runId));
+			continue;
+		}
+		if (liveness === "unknown") {
+			const unknownSince = claim.unknownSince ?? now;
+			if (unknownSince !== claim.unknownSince) writeFileAtomic(claimPath(directory, claim.runId), { ...claim, unknownSince });
+			if (now - unknownSince > UNKNOWN_LIVENESS_MAX_AGE_MS) removeQuietly(claimPath(directory, claim.runId));
+		} else if (claim.unknownSince !== undefined) {
+			writeFileAtomic(claimPath(directory, claim.runId), { ...claim, unknownSince: undefined });
 		}
 	}
-	for (const ticket of listTickets(directory)) {
-		if (checkRecordedPidLiveness(ticket.waiter) === "dead") removeTicket(directory, ticket.ticketId);
+	for (const ticket of tickets) {
+		if (treeProcessLiveness(ticket.waiter, startKeys) === "dead") removeTicket(directory, ticket.ticketId);
 	}
 }
 
@@ -462,7 +517,7 @@ export async function openTreeConcurrencyPool(rootRunId: string, limit: number):
 	if (!Number.isInteger(limit) || limit <= 0) throw new Error("Tree concurrency limit must be a positive integer.");
 	const key = `${rootRunId}\n${limit}`;
 	const cached = openPools.get(key);
-	if (cached) return cached;
+	if (cached) return validateTreeConcurrencyDescriptor(cached);
 	fs.mkdirSync(TREE_CONCURRENCY_ROOT, { recursive: true, mode: 0o700 });
 	const rawDirectory = path.join(TREE_CONCURRENCY_ROOT, safeRootRunId(rootRunId));
 	ensurePoolDirectories(rawDirectory);
@@ -509,17 +564,25 @@ function createHandle(descriptor: TreeConcurrencyDescriptor, runId: string): Tre
 		markStarted(pid: number) {
 			const claim = self();
 			if (!claim || claim.holder) return;
-			const startedAt = processStartKeys()?.get(pid);
+			const startedAt = processStartKeys([pid])?.get(pid);
 			writeFileAtomic(claimPath(directory, runId), { ...claim, holder: { pid, ...identityScope(), ...(startedAt ? { startedAt } : {}) }, updatedAt: Date.now() });
 		},
 		async attachSelf(kind: TreeSlotKind = "runner") {
-			await withLock(directory, () => {
-				const claim = self();
-				if (!claim) throw new Error(`Tree concurrency: run '${runId}' holds no claim; acquire one first (attachOwnTreeSlot does).`);
-				// The state is kept: a revived run that was yielded stays yielded and takes its turn at turn_start.
-				writeFileAtomic(claimPath(directory, runId), { ...claim, kind, holder: currentTreeProcessIdentity(), updatedAt: Date.now(), generation: claim.generation + 1 });
-				removeTicketsOfRun(directory, runId);
-			}, lifetime.signal);
+			// The claim may have been reclaimed between a caller's unlocked read and the lock: then this acquires one,
+			// waiting its turn, and attaches on a later pass — never a run left uncounted for life.
+			for (;;) {
+				const attached = await withLock(directory, () => {
+					reclaim(directory);
+					const claim = self();
+					if (!claim) return false;
+					// The state is kept: a revived run that was yielded stays yielded and takes its turn at turn_start.
+					writeFileAtomic(claimPath(directory, runId), { ...claim, kind, holder: currentTreeProcessIdentity(), updatedAt: Date.now(), generation: claim.generation + 1 });
+					removeTicketsOfRun(directory, runId);
+					return true;
+				}, lifetime.signal);
+				if (attached) return;
+				await resumeHandle({ descriptor, runId, signal: lifetime.signal }, { kind });
+			}
 		},
 		release() {
 			lifetime.abort(new TreeSlotAbortedError());
@@ -578,6 +641,8 @@ async function resumeHandle(target: ResumeTarget, options: { kind?: TreeSlotKind
 				reclaim(directory);
 				const claim = readTreeSlotClaim(directory, runId);
 				if (claim?.state === "active") return "active";
+				// A ticket of this run removed by another handle, or swept, is re-enqueued: a waiter never polls a ghost.
+				if (ticket && !fs.existsSync(path.join(ticketsDir(directory), `${ticket.ticketId}.json`))) ticket = undefined;
 				if (!ticket) ticket = enqueueTicket(directory, { runId, purpose: claim ? "resume" : "start" });
 				const head = listTickets(directory)[0];
 				if (head?.ticketId !== ticket.ticketId) return "waiting";
@@ -631,9 +696,8 @@ export function ownTreeSlot(): TreeSlotHandle | undefined {
  * From inside a run's process: takes over the claim the launcher acquired, or waits for a slot in FIFO order when
  * there is none (a run that outlived its launcher), and makes this process the holder.
  */
-export async function attachOwnTreeSlot(descriptor: TreeConcurrencyDescriptor, runId: string, kind: TreeSlotKind, options: { signal?: AbortSignal; pollMs?: number } = {}): Promise<TreeSlotHandle> {
+export async function attachOwnTreeSlot(descriptor: TreeConcurrencyDescriptor, runId: string, kind: TreeSlotKind, _options: { signal?: AbortSignal; pollMs?: number } = {}): Promise<TreeSlotHandle> {
 	const handle = createHandle(descriptor, runId);
-	if (handle.state() === "none") await handle.resume({ kind, signal: options.signal, pollMs: options.pollMs });
 	await handle.attachSelf(kind);
 	setOwnTreeSlot(handle);
 	return handle;
@@ -662,7 +726,7 @@ export function yieldTreeSlotWhileBlocked(handle: TreeSlotHandle): () => void {
 	};
 }
 
-export async function treeConcurrencySnapshot(descriptor: TreeConcurrencyDescriptor): Promise<TreeConcurrencySnapshot> {
+export async function treeConcurrencySnapshot(descriptor: TreeConcurrencyDescriptor, options: { maxWaitMs?: number } = {}): Promise<TreeConcurrencySnapshot> {
 	const directory = descriptor.directory;
 	return withLock(directory, () => {
 		reclaim(directory);
@@ -678,7 +742,7 @@ export async function treeConcurrencySnapshot(descriptor: TreeConcurrencyDescrip
 			claims: claims.map((claim) => ({ runId: claim.runId, kind: claim.kind, state: claim.state, ...(claim.holder ? { holderPid: claim.holder.pid } : {}), launcherPid: claim.launcher.pid, ageMs: now - claim.acquiredAt })),
 			tickets: tickets.map((ticket) => ({ runId: ticket.runId, purpose: ticket.purpose, enqueuedAt: ticket.enqueuedAt, waiterPid: ticket.waiter.pid })),
 		};
-	});
+	}, options.maxWaitMs === undefined ? undefined : AbortSignal.timeout(options.maxWaitMs));
 }
 
 export function formatTreeConcurrency(snapshot: TreeConcurrencySnapshot): string {

@@ -2288,6 +2288,7 @@ async function resumeAsyncRun(input: {
 		childRuntime: input.deps.childRuntime,
 
 		treeConcurrencyLimit: input.deps.config.treeConcurrencyLimit,
+		signal: input.signal,
 		projectTrusted: sessionProjectTrust(input.ctx),
 			}),
 			availableModels,
@@ -2442,6 +2443,7 @@ async function resumeAsyncRun(input: {
 		childRuntime: input.deps.childRuntime,
 
 		treeConcurrencyLimit: input.deps.config.treeConcurrencyLimit,
+		signal: input.signal,
 		projectTrusted: sessionProjectTrust(input.ctx),
 		}),
 		cwd: effectiveCwd,
@@ -3726,6 +3728,7 @@ async function runAsyncPath(data: ExecutionContextData, deps: ExecutorDeps): Pro
 		childRuntime: deps.childRuntime,
 
 		treeConcurrencyLimit: deps.config.treeConcurrencyLimit,
+		signal: data.signal,
 		projectTrusted: sessionProjectTrust(ctx),
 	});
 	const availableModels: ModelInfo[] = ctx.modelRegistry.getAvailable().map(toModelInfo);

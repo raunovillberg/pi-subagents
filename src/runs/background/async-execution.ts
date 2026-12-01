@@ -70,7 +70,7 @@ import { inheritedNestedParentAddressOf, inheritedNestedRouteOf, nestedResultsPa
 import { SUBAGENT_PARENT_SESSION_ENV, type ChildRuntimeConfig } from "../shared/child-runtime-config.ts";
 import { childSessionFactoryModule } from "../shared/child-session.ts";
 import { inheritedChildRuntime } from "../shared/child-launch.ts";
-import { acquireTreeSlot, formatTreeConcurrency, openTreeConcurrencyPool, resolveTreeConcurrencyLimitFor, treeConcurrencySnapshot, validateTreeConcurrencyDescriptor, type TreeConcurrencyDescriptor, type TreeSlotHandle } from "./tree-concurrency.ts";
+import { acquireTreeSlot, formatTreeConcurrency, openTreeConcurrencyPool, resolveTreeConcurrencyLimitFor, TreeSlotAbortedError, treeConcurrencySnapshot, validateTreeConcurrencyDescriptor, type TreeConcurrencyDescriptor, type TreeSlotHandle } from "./tree-concurrency.ts";
 import { resultFilePath } from "./result-files.ts";
 import { updateActiveRunIndex } from "./active-run-index.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
@@ -194,6 +194,8 @@ interface AsyncExecutionContext {
 	projectTrusted?: boolean;
 	/** The launcher's `treeConcurrencyLimit`; a nested launcher inherits its tree's pool instead. */
 	treeConcurrencyLimit?: number;
+	/** The launching tool call's abort signal: a launch queued by the tree concurrency cap stops waiting when it fires. */
+	signal?: AbortSignal;
 	/** The parent's model registry, read at launch to name a provider an extension registered there. */
 	parentProviderRegistry?: Pick<ParentProviderRegistry, "getRegisteredProviderIds">;
 }
@@ -205,7 +207,13 @@ interface AsyncExecutionContext {
  */
 /** Whether this launch draws on a tree pool at all (an inherited one, or a configured limit); decided without touching the pool. */
 function treeConcurrencyApplies(ctx: AsyncExecutionContext): boolean {
-	return !!ctx.childRuntime?.treeConcurrency || resolveTreeConcurrencyLimitFor(ctx.cwd, ctx.treeConcurrencyLimit) !== undefined;
+	if (ctx.childRuntime?.treeConcurrency) return true;
+	try {
+		return resolveTreeConcurrencyLimitFor(ctx.cwd, ctx.treeConcurrencyLimit) !== undefined;
+	} catch {
+		// An invalid limit is the launch's error to report, not a synchronous throw: wrap, and let withTreeSlot say it.
+		return true;
+	}
 }
 
 /** The tree's pool: a nested launcher inherits it; a top-level one opens its session's pool when the limit is configured. */
@@ -235,12 +243,15 @@ export async function withTreeSlot<P extends { ctx: AsyncExecutionContext; machi
 	let result: AsyncExecutionResult;
 	try {
 		const descriptor = await resolveTreeConcurrency(params.ctx);
-		if (descriptor) treeSlot = await acquireTreeSlot(descriptor, { runId: id, kind: params.machine ? "placed" : "runner" });
+		if (descriptor) treeSlot = await acquireTreeSlot(descriptor, { runId: id, kind: params.machine ? "placed" : "runner", signal: params.ctx.signal });
 		const started = start(id, { ...params, treeSlot });
 		result = await (isPromiseLike(started) ? started : Promise.resolve(started));
 	} catch (error) {
 		treeSlot?.release();
-		return formatAsyncStartError(mode, `Tree concurrency admission failed for '${id}': ${error instanceof Error ? error.message : String(error)}`);
+		const aborted = error instanceof TreeSlotAbortedError;
+		return formatAsyncStartError(mode, aborted
+			? `Tree concurrency admission for '${id}' was aborted while waiting for a slot; nothing was launched`
+			: `Tree concurrency admission failed for '${id}': ${error instanceof Error ? error.message : String(error)}`);
 	}
 	if (result.isError) {
 		treeSlot?.release();
@@ -250,7 +261,8 @@ export async function withTreeSlot<P extends { ctx: AsyncExecutionContext; machi
 	// A start reports the tree's state so the caller sees the queue it queued in; the line is informational only.
 	let line = "";
 	try {
-		const snapshot = await treeConcurrencySnapshot(treeSlot.descriptor);
+		// Informational: never make a live run's reply wait on the lock for long.
+		const snapshot = await treeConcurrencySnapshot(treeSlot.descriptor, { maxWaitMs: 2_000 });
 		const waited = treeSlot.queuedMs() ?? 0;
 		line = `${formatTreeConcurrency(snapshot)}${waited >= 1_000 ? ` · waited ${Math.round(waited / 1_000)}s for a slot` : ""}`;
 		result = { ...result, details: { ...result.details, treeConcurrency: { ...snapshot, admissionWaitMs: waited } } };

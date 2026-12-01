@@ -90,16 +90,25 @@ describe("tree concurrency limit", () => {
 		assert.throws(() => validateTreeConcurrencyDescriptor({ ...first, directory: "/tmp" }), /outside the managed root/);
 	});
 
-	it("settings: a project's explicit 0 is off and does not fall through to config.json; project beats user", () => {
+	it("settings: a project's explicit 0 is off and does not fall through; project beats user, user beats config", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zq-settings-"));
 		assert.equal(resolveTreeConcurrencyLimitFor(dir, 3), 3, "no settings: config.json applies");
-		fs.mkdirSync(path.join(dir, ".pi"));
-		fs.writeFileSync(path.join(dir, ".pi", "settings.json"), JSON.stringify({ subagents: { treeConcurrencyLimit: 0 } }));
-		assert.equal(resolveTreeConcurrencyLimitFor(dir, 3), undefined, "an explicit 0 in the project is off");
-		fs.writeFileSync(path.join(dir, ".pi", "settings.json"), JSON.stringify({ subagents: { treeConcurrencyLimit: 2 } }));
-		assert.equal(resolveTreeConcurrencyLimitFor(dir, 3), 2);
-		assert.equal(resolveTreeConcurrencyLimitFor(path.join(dir, "nested", "deeper"), 3), 2, "the nearest project root's settings apply");
-		assert.equal(resolveTreeConcurrencyLimitFor(undefined, 3), 3);
+		// The isolated loader's HOME: the user settings live under it.
+		const userDir = path.join(os.homedir(), ".pi", "agent");
+		fs.mkdirSync(userDir, { recursive: true });
+		fs.writeFileSync(path.join(userDir, "settings.json"), JSON.stringify({ subagents: { treeConcurrencyLimit: 7 } }));
+		try {
+			assert.equal(resolveTreeConcurrencyLimitFor(dir, 3), 7, "user settings beat config.json");
+			fs.mkdirSync(path.join(dir, ".pi"));
+			fs.writeFileSync(path.join(dir, ".pi", "settings.json"), JSON.stringify({ subagents: { treeConcurrencyLimit: 0 } }));
+			assert.equal(resolveTreeConcurrencyLimitFor(dir, 3), undefined, "an explicit 0 in the project is off, whatever the user or config say");
+			fs.writeFileSync(path.join(dir, ".pi", "settings.json"), JSON.stringify({ subagents: { treeConcurrencyLimit: 2 } }));
+			assert.equal(resolveTreeConcurrencyLimitFor(dir, 3), 2, "project beats user");
+			assert.equal(resolveTreeConcurrencyLimitFor(path.join(dir, "nested", "deeper"), 3), 2, "the nearest project root's settings apply");
+			assert.equal(resolveTreeConcurrencyLimitFor(undefined, 3), 3);
+		} finally {
+			fs.rmSync(path.join(userDir, "settings.json"), { force: true });
+		}
 	});
 });
 
@@ -326,21 +335,36 @@ describe("tree concurrency liveness", () => {
 		assert.equal(treeProcessLiveness({ ...me, startedAt: "Thu Jan  1 00:00:00 1970" }), "dead");
 	});
 
-	it("the start time is locale-independent: an identity recorded under another locale is still alive here", () => {
-		// A pane spawned by a GUI app (no LANG) and a runner under a Finnish terminal must agree on a live pid.
-		const foreign = inChildProcess({ LC_ALL: "fi_FI.UTF-8", LANG: "fi_FI.UTF-8" }, `const me = m.currentTreeProcessIdentity(); console.log(JSON.stringify({ pid: process.pid, startedAt: me.startedAt }));`) as { pid: number; startedAt?: string };
-		assert.ok(foreign.startedAt, "the child recorded a start time");
-		const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: "ignore" });
+	it("the start time is locale-independent: a live process under another locale is still alive here", async () => {
+		// A pane spawned by a GUI app (no LANG) and a runner under a Finnish terminal must agree on a live pid:
+		// the foreign process records its own identity and stays alive while this process judges it.
+		const outFile = path.join(os.tmpdir(), `zq-foreign-${process.pid}.json`);
+		const foreign = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", `
+			import * as fs from "node:fs";
+			const m = await import(${JSON.stringify(MODULE)});
+			const me = m.currentTreeProcessIdentity();
+			fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(me));
+			setTimeout(() => {}, 8000);
+		`], { stdio: "ignore", env: { ...process.env, LC_ALL: "fi_FI.UTF-8", LANG: "fi_FI.UTF-8" } });
 		try {
-			// Same start time for a live pid, whichever locale asks: this process' own identity reads alive here.
+			for (let i = 0; i < 100 && !fs.existsSync(outFile); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+			const identity = JSON.parse(fs.readFileSync(outFile, "utf-8")) as { pid: number; startedAt?: string };
+			assert.equal(identity.pid, foreign.pid);
+			assert.match(identity.startedAt ?? "", /^[A-Z][a-z]{2} [A-Z][a-z]{2} {1,2}\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/, "recorded in the C-locale format under a Finnish LANG");
+			assert.equal(treeProcessLiveness(identity as never), "alive", "alive when judged from this process' locale");
+			assert.equal(treeProcessLiveness({ ...identity, startedAt: "Thu Jan  1 00:00:00 1970" } as never), "dead");
 			const mine = currentTreeProcessIdentity();
-			assert.match(mine.startedAt ?? "", /^[A-Z][a-z]{2} [A-Z][a-z]{2} {1,2}\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/, "the C-locale ps format, whatever this process' LANG");
 			assert.equal(treeProcessLiveness(mine), "alive");
-			// A start time recorded for another process (this test process, started in another second) reads dead for the child.
-			assert.equal(treeProcessLiveness({ pid: child.pid!, startedAt: mine.startedAt }), "dead");
 		} finally {
-			child.kill();
+			foreign.kill();
+			fs.rmSync(outFile, { force: true });
 		}
+	});
+
+	it("a start time recorded in another pid namespace is never compared here: unknown, not dead", () => {
+		const me = currentTreeProcessIdentity();
+		if (!me.startedAt) return;
+		assert.equal(treeProcessLiveness({ ...me, pidNamespaceScope: "container:other", startedAt: "Thu Jan  1 00:00:00 1970" }), "unknown");
 	});
 
 	it("a ps that cannot answer makes the start-time check unknown, not dead", () => {
@@ -405,12 +429,114 @@ describe("tree concurrency self attach", () => {
 		fresh.release();
 	});
 
-	it("attach without a claim is refused, and a released handle is dead", async () => {
+	it("attach without a claim acquires one, and a released handle is dead", async () => {
 		const descriptor = await pool(1);
-		await assert.rejects(treeSlotHandle(descriptor, "never").attachSelf(), /holds no claim/);
+		const fresh = treeSlotHandle(descriptor, "never");
+		await fresh.attachSelf();
+		assert.equal(fresh.state(), "active");
+		fresh.release();
 		const handle = await acquireTreeSlot(descriptor, { runId: "x", kind: "runner" });
 		handle.release();
 		await assert.rejects(handle.attachSelf(), TreeSlotAbortedError);
 		await assert.rejects(handle.resume(), TreeSlotAbortedError);
+	});
+});
+
+describe("tree concurrency round-2 fixes", () => {
+	it("a launch queued by the cap is aborted by the tool call's signal and launches nothing", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zq-abort-"));
+		fs.mkdirSync(path.join(dir, ".pi"));
+		fs.writeFileSync(path.join(dir, ".pi", "settings.json"), JSON.stringify({ subagents: { treeConcurrencyLimit: 1 } }));
+		const ctx = { pi: { events: { emit() {} } }, cwd: dir, currentSessionId: "abort" };
+		let launched = 0;
+		const held = await withTreeSlot("held", { ctx }, "single", () => { launched++; return { content: [{ type: "text", text: "ok" }], details: {} }; });
+		assert.equal(held.isError, undefined);
+		const controller = new AbortController();
+		const queued = withTreeSlot("queued", { ctx: { ...ctx, signal: controller.signal } }, "single", () => { launched++; return { content: [{ type: "text", text: "never" }], details: {} }; });
+		await pending(queued);
+		controller.abort();
+		const result = await queued;
+		assert.equal(result.isError, true);
+		assert.match(result.content[0]!.text, /aborted while waiting for a slot; nothing was launched/);
+		assert.equal(launched, 1, "the aborted launch never started");
+		const descriptor = validateTreeConcurrencyDescriptor({ version: 1, rootRunId: "abort", directory: path.join(TREE_CONCURRENCY_ROOT, "abort"), limit: 1 });
+		assert.equal((await treeConcurrencySnapshot(descriptor)).queued, 0, "no ticket left behind");
+		treeSlotHandle(descriptor, "held").release();
+	});
+
+	it("an invalid limit is reported by the launch, not thrown synchronously", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zq-invalid-"));
+		fs.mkdirSync(path.join(dir, ".pi"));
+		fs.writeFileSync(path.join(dir, ".pi", "settings.json"), JSON.stringify({ subagents: { treeConcurrencyLimit: "3" } }));
+		const result = await withTreeSlot("x", { ctx: { pi: { events: { emit() {} } }, cwd: dir, currentSessionId: "invalid" } }, "single", () => ({ content: [{ type: "text", text: "never" }], details: {} }));
+		assert.equal(result.isError, true);
+		assert.match(result.content[0]!.text, /positive integer/);
+	});
+
+	it("a live claim whose liveness is unknown is kept until it has been unknown for a day", async () => {
+		const descriptor = await pool(1);
+		const claim = await acquireTreeSlot(descriptor, { runId: "old", kind: "runner" });
+		claim.markStarted(process.pid);
+		const file = path.join(descriptor.directory, "claims", `${encodeURIComponent("old")}.json`);
+		// Acquired a day ago, alive holder: kept (liveness is alive, so the age rule does not apply at all).
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf-8")), acquiredAt: Date.now() - 25 * 60 * 60_000 }));
+		assert.equal((await treeConcurrencySnapshot(descriptor)).active, 1);
+		// Unknown since a day ago (a holder in another namespace, never checkable): reclaimed.
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf-8")), holder: { pid: process.pid, pidNamespaceScope: "container:other", startedAt: "x" }, unknownSince: Date.now() - 25 * 60 * 60_000 }));
+		assert.equal((await treeConcurrencySnapshot(descriptor)).active, 0);
+		claim.release();
+	});
+
+	it("a lock left by a dead owner of unknown liveness (another pid namespace) goes stale after a minute", async () => {
+		const descriptor = await pool(1);
+		const lockPath = path.join(descriptor.directory, "admission.lock");
+		const takeStaleLock = (ageMs: number) => {
+			if (!fs.existsSync(lockPath)) fs.mkdirSync(lockPath, { mode: 0o700 });
+			// Dead in its own namespace, a pid number that may or may not exist here: liveness is unknown, not dead.
+			fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({ pid: deadPid(), pidNamespaceScope: "container:other", token: "far" }));
+			const at = new Date(Date.now() - ageMs);
+			fs.utimesSync(lockPath, at, at);
+		};
+		takeStaleLock(5_000);
+		const impatient = abortable(descriptor, "too-soon");
+		try {
+			await pending(impatient.promise, );
+			assert.equal((await treeConcurrencySnapshot(descriptor, { maxWaitMs: 200 })).queued, undefined, "the snapshot itself respects its wait bound");
+		} catch (error) {
+			assert.match(String(error), /aborted/i, "a bounded snapshot gives up on a lock that is not yet stale");
+		} finally {
+			impatient.abort();
+			await Promise.allSettled([impatient.promise]);
+		}
+		takeStaleLock(70_000);
+		const admitted = await acquireTreeSlot(descriptor, { runId: "after-stale", kind: "runner", pollMs: 20 });
+		assert.equal(admitted.state(), "active");
+		admitted.release();
+	});
+
+	it("attach acquires a fresh claim when the launcher's was reclaimed meanwhile", async () => {
+		const descriptor = await pool(1);
+		const handle = await acquireTreeSlot(descriptor, { runId: "vanishing", kind: "runner" });
+		handle.release();
+		const own = await attachOwnTreeSlot(descriptor, "vanishing", "runner");
+		assert.equal(own.state(), "active");
+		assert.equal((await treeConcurrencySnapshot(descriptor)).claims[0]?.holderPid, process.pid);
+		own.release();
+		setOwnTreeSlot(undefined);
+	});
+
+	it("a waiter whose ticket was removed by another handle re-enqueues instead of waiting forever", async () => {
+		const descriptor = await pool(1);
+		const holder = await acquireTreeSlot(descriptor, { runId: "holder", kind: "runner" });
+		const waiter = treeSlotHandle(descriptor, "waiter");
+		const waiting = waiter.resume({ ...POLL });
+		await pending(waiting);
+		assert.equal((await treeConcurrencySnapshot(descriptor)).queued, 1);
+		// Another handle of the same run removes its tickets (a release that lost the race with this resume).
+		for (const file of fs.readdirSync(path.join(descriptor.directory, "tickets"))) fs.rmSync(path.join(descriptor.directory, "tickets", file));
+		holder.release();
+		await waiting;
+		assert.equal(waiter.state(), "active");
+		waiter.release();
 	});
 });
