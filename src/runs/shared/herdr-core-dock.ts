@@ -126,8 +126,10 @@ export function resetHerdrAppFocusProbe(): void { keepFocusSupport = "unknown"; 
  */
 let explicitPaneSupport: "unknown" | "yes" | "no" = "unknown";
 const UNKNOWN_PANE_ARGUMENT = /unknown argument\(s\):[^"]*\bpane\b/i;
-/** The app's refusals while it is still catching up with a new terminal: its view lags, or its adoption of the labelled terminal is under way. */
-const VIEW_LAGGING = /no running terminal|without herdr\.space or herdr\.tab labels/iu;
+/** The app's refusals while it is still catching up with a new terminal: its view lags, its adoption of the labelled terminal is under way, or that adoption is changing its pane right now. */
+const VIEW_LAGGING = /no running terminal|without herdr\.space or herdr\.tab labels|pane change in progress/iu;
+/** The explicit keep gets longer than the dance did: the child already took seconds to start, and under load the app's adoption of it can take more. */
+const EXPLICIT_RETRY = { attempts: 40, intervalMs: 250 } as const;
 
 async function appDo(run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, command: string, payload: Record<string, unknown>): Promise<ReturnType<typeof appReply>> {
 	const bin = env.HERDR_APP_BIN?.trim() || "herdr-app";
@@ -171,27 +173,35 @@ let dockQueue: Promise<void> = Promise.resolve();
  * app's listing shows it. With explicit pane targets the app does that in one keep, moving a pane it already gave the
  * terminal on its labels; otherwise a sequence of focuses places it and the user's focus is restored afterwards.
  */
-async function dockStack(terminalId: string, anchor: { terminal: string }, run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, sleep: NonNullable<DockDeps["sleep"]>, retry: { attempts: number; intervalMs: number }, mainPercent: number): Promise<{ ok: true } | { ok: false; error: string }> {
-	const listing = appReply(await run("herdr-app", ["ls"], { env, timeout: 10_000 }));
-	const panes = listing.ok ? anchorPanes(listing.body, anchor.terminal) : undefined;
-	if (panes && explicitPaneSupport !== "no") {
+async function dockStack(terminalId: string, anchor: { terminal: string }, run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, sleep: NonNullable<DockDeps["sleep"]>, retry: { attempts: number; intervalMs: number }, mainPercent: number): Promise<DockOutcome> {
+	// The column is read from the app's listing, so it survives a reload of this process; the anchor's pane must be in it.
+	let panes: ReturnType<typeof anchorPanes>;
+	for (let attempt = 1; ; attempt++) {
+		const listing = appReply(await run("herdr-app", ["ls"], { env, timeout: 10_000 }));
+		panes = listing.ok ? anchorPanes(listing.body, anchor.terminal) : undefined;
+		if (panes || attempt >= retry.attempts) break;
+		await sleep(retry.intervalMs);
+	}
+	if (!panes) return { ok: false, path: "none", error: `the app's listing does not show the orchestrator pane for terminal '${anchor.terminal}'` };
+	if (explicitPaneSupport !== "no") {
 		const newest = panes.agents.at(-1);
-		const placed = await appDoEventually(run, env, sleep, "terminal.keep", { terminal: terminalId, place: newest ? "down" : "right", pane: newest ?? panes.main }, retry, (error) => VIEW_LAGGING.test(error));
+		const placed = await appDoEventually(run, env, sleep, "terminal.keep", { terminal: terminalId, place: newest ? "down" : "right", pane: newest ?? panes.main }, { attempts: EXPLICIT_RETRY.attempts, intervalMs: retry.intervalMs }, (error) => VIEW_LAGGING.test(error));
 		if (placed.ok) {
 			explicitPaneSupport = "yes";
 			await balanceStack(anchor, { run, env, sleep, mainPercent });
-			return { ok: true };
+			return { ok: true, path: "explicit" };
 		}
 		// An app that cannot move an adopted pane (before herdr-app#1444's move) already shows the child beside its
 		// orchestrator: the dock is done, only the even column is not its shape to fix.
-		if (/already has a pane/iu.test(placed.error)) return { ok: true };
-		if (!UNKNOWN_PANE_ARGUMENT.test(placed.error)) return placed;
+		if (/already has a pane/iu.test(placed.error)) return { ok: true, path: "explicit" };
+		// Only a stock app's "unknown argument" sends the child through the focus sequence; any other refusal is reported.
+		if (!UNKNOWN_PANE_ARGUMENT.test(placed.error)) return { ok: false, path: "explicit", error: placed.error };
 		explicitPaneSupport = "no";
 	}
 	const status = appReply(await run("herdr-app", ["status"], { env, timeout: 10_000 }));
 	const focused = status.ok ? (status.body as AppStatus).focused_pane : undefined;
 	const anchorPane = await appDoEventually(run, env, sleep, "pane.focus", { terminal: anchor.terminal }, retry);
-	if (!anchorPane.ok) return anchorPane;
+	if (!anchorPane.ok) return { ok: false, path: "focus-sequence", error: anchorPane.error };
 	const previous = stackTails.get(anchor.terminal);
 	let placed: ReturnType<typeof appReply>;
 	if (previous) {
@@ -204,26 +214,26 @@ async function dockStack(terminalId: string, anchor: { terminal: string }, run: 
 				stackTails.set(anchor.terminal, terminalId);
 				if (focused) await appDo(run, env, "pane.focus", { pane: focused });
 				await balanceStack(anchor, { run, env, sleep, mainPercent });
-				return { ok: true };
+				return { ok: true, path: "focus-sequence" };
 			}
 		}
 		// The previous sibling is gone (closed, or its pane lagged too long): start a new column at the anchor,
 		// which must be focused again because the sequence above focused the missing sibling's pane slot.
 		if (!(await appDoEventually(run, env, sleep, "pane.focus", { terminal: anchor.terminal }, retry)).ok) {
 			if (focused) await appDo(run, env, "pane.focus", { pane: focused });
-			return { ok: false, error: `could not focus the orchestrator pane for terminal '${anchor.terminal}'` };
+			return { ok: false, path: "focus-sequence", error: `could not focus the orchestrator pane for terminal '${anchor.terminal}'` };
 		}
 	}
 	placed = await appDoEventually(run, env, sleep, "terminal.keep", { terminal: terminalId, place: "right" }, retry);
 	if (!placed.ok) {
 		if (focused) await appDo(run, env, "pane.focus", { pane: focused });
-		return placed;
+		return { ok: false, path: "focus-sequence", error: placed.error };
 	}
 	await appDoEventually(run, env, sleep, "pane.focus", { terminal: terminalId }, retry);
 	stackTails.set(anchor.terminal, terminalId);
 	if (focused) await appDo(run, env, "pane.focus", { pane: focused });
 	await balanceStack(anchor, { run, env, sleep, mainPercent });
-	return { ok: true };
+	return { ok: true, path: "focus-sequence" };
 }
 
 /** What `herdr-app ls` shows of one terminal: its pane, and the sub-agents the app lists under it. */
@@ -280,8 +290,14 @@ export async function balanceStack(anchor: { terminal: string }, deps: DockDeps 
 /** The app's view of the core's terminals lags a new terminal by a moment; `terminal.keep` is idempotent, so a refused "no running terminal" is retried briefly. */
 export const DOCK_RETRY = { attempts: 20, intervalMs: 250 } as const;
 
+/** How a dock went, for the run's event log: `explicit` asked the app for the column in one keep (herdr-app#1444), `focus-sequence` is the stock fallback. */
+export type DockOutcome = { ok: true; path: DockPath } | { ok: false; path: DockPath; error: string };
+type DockPath = "explicit" | "focus-sequence" | "none";
+
 export interface DockDeps {
 	env?: NodeJS.ProcessEnv;
+	/** Told how each dock went, so a silent failure is never mistaken for a feature that does nothing. */
+	onOutcome?: (outcome: DockOutcome) => void;
 	run?: typeof runBoundedCommand;
 	sleep?: (ms: number) => Promise<void>;
 	retry?: Partial<typeof DOCK_RETRY>;
@@ -305,7 +321,13 @@ export async function dockHerdrCoreTerminal(terminalId: string, place: HerdrCore
 	if (isStackDock(place)) {
 		if (!deps.anchor) return { ok: false, error: 'dock: "stack" needs the orchestrator terminal to anchor to.' };
 		// Serialized: a sequence that focuses panes must not interleave with another.
-		const outcome = dockQueue.then(() => dockStack(terminalId, deps.anchor!, run, env, sleep, { attempts, intervalMs }, deps.mainPercent ?? DEFAULTS.dockMainPercent));
+		const settle = async (): Promise<{ ok: true } | { ok: false; error: string }> => {
+			const result = await dockStack(terminalId, deps.anchor!, run, env, sleep, { attempts, intervalMs }, deps.mainPercent ?? DEFAULTS.dockMainPercent);
+			deps.onOutcome?.(result);
+			if (result.ok) return { ok: true };
+			return { ok: false, error: result.error };
+		};
+		const outcome = dockQueue.then(settle, (error: unknown) => { const failed: DockOutcome = { ok: false, path: "none", error: String(error) }; deps.onOutcome?.(failed); return { ok: false as const, error: failed.error }; });
 		dockQueue = outcome.then(() => undefined, () => undefined);
 		return outcome;
 	}
@@ -319,11 +341,12 @@ export async function dockHerdrCoreTerminal(terminalId: string, place: HerdrCore
 	const status = handBack ? appReply(await run("herdr-app", ["status"], { env, timeout: 10_000 })) : undefined;
 	const focused = status?.ok ? (status.body as AppStatus).focused_pane : undefined;
 	const placed = await appDoEventually(run, env, sleep, keep, payload, { attempts, intervalMs }, (error) => /no running terminal/iu.test(error));
-	if (!placed.ok) return placed;
+	if (!placed.ok) { deps.onOutcome?.({ ok: false, path: "none", error: placed.error }); return placed; }
 	if (focused && !herdrAppKeepsFocus()) {
 		// Wait for the pane to exist before restoring, or the app applies the new pane's focus after our restore.
 		await appDoEventually(run, env, sleep, "pane.focus", { terminal: terminalId }, { attempts, intervalMs });
 		await appDo(run, env, "pane.focus", { pane: focused });
 	}
+	deps.onOutcome?.({ ok: true, path: "none" });
 	return { ok: true };
 }

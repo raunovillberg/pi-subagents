@@ -1,9 +1,12 @@
-import type { HerdrCoreLocalMachineReference, PlacementMachineReference } from "../../shared/types.ts";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { appendJsonl } from "../../shared/artifacts.ts";
+import { ASYNC_DIR, SUBAGENT_LIFECYCLE_ARTIFACT_VERSION, type HerdrCoreLocalMachineReference, type PlacementMachineReference } from "../../shared/types.ts";
 import { SocketRpcClient, type HerdrRpcClient } from "./herdr-connection.ts";
 import type { HerdrRunIdentity } from "./herdr-placed-run.ts";
 import { localMachineAccess } from "./local-machine-access.ts";
 import { getPiSpawnCommand } from "./pi-spawn.ts";
-import { balanceStack, dockHerdrCoreTerminal, readHerdrCoreSettings, type DockDeps, type HerdrCoreSettings } from "./herdr-core-dock.ts";
+import { balanceStack, dockHerdrCoreTerminal, readHerdrCoreSettings, type DockDeps, type DockOutcome, type HerdrCoreSettings } from "./herdr-core-dock.ts";
 import { createPlacedRuntimeDir, hashedRuntimeDirName, PlacedRunOwner } from "./placed-run-owner.ts";
 import type { PlacementEvidenceProof, PlacementLaunchRequest, PlacementMachineAccess, PlacementOwnedPane, PlacementOwnedRun, PlacementPaneHost, PlacementPromptOptions, PlacementReconnectCheck, PlacementRunState, PlacementSockets, PlacementStartOptions } from "./placement-host.ts";
 
@@ -108,6 +111,15 @@ export const herdrCoreHost = {
 	closeOwnedPane: closeOwnedCoreTerminal,
 } satisfies PlacementPaneHost<HerdrCoreConnection, HerdrCoreCandidate>;
 
+/** The dock's outcome in the run's own event log, so a column that did not form can be read about afterwards. Best-effort: the log is never worth a launch. */
+function recordDockOutcome(runId: string, terminalId: string, place: HerdrCoreSettings["dock"], outcome: DockOutcome): void {
+	try {
+		const eventsPath = path.join(ASYNC_DIR, runId, "events.jsonl");
+		if (!fs.existsSync(eventsPath)) return;
+		appendJsonl(eventsPath, JSON.stringify({ type: "subagent.dock", lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION, ts: Date.now(), runId, terminal: terminalId, place, ...outcome }));
+	} catch { /* best-effort */ }
+}
+
 export class HerdrCorePlacedRunOwner extends PlacedRunOwner<HerdrCoreConnection, HerdrCoreLocalMachineReference> {
 	#settings: HerdrCoreSettings;
 	#dockDeps: DockDeps;
@@ -124,7 +136,7 @@ export class HerdrCorePlacedRunOwner extends PlacedRunOwner<HerdrCoreConnection,
 	override async launch(request: PlacementLaunchRequest, onPane: (owned: PlacementOwnedPane) => Promise<void>, options: PlacementStartOptions = {}): Promise<{ owned: PlacementOwnedPane; terminalId: string; argv: string[] }> {
 		const launched = await super.launch(request, onPane, options);
 		if (this.#settings.dock !== "off" && this.terminalId) {
-			const docked = await dockHerdrCoreTerminal(this.terminalId, this.#settings.dock, { ...this.#dockDeps, anchor: { terminal: this.machine.parentTerminal }, mainPercent: this.#settings.dockMainPercent });
+			const docked = await dockHerdrCoreTerminal(this.terminalId, this.#settings.dock, { ...this.#dockDeps, onOutcome: (outcome) => recordDockOutcome(this.runId, this.terminalId!, this.#settings.dock, outcome), anchor: { terminal: this.machine.parentTerminal }, mainPercent: this.#settings.dockMainPercent });
 			this.#docked = docked.ok;
 			if (!docked.ok) this.dockFailure = docked.error;
 		}

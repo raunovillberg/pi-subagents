@@ -3,9 +3,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, it } from "node:test";
-import { dockCommand, dockHerdrCoreTerminal, HERDR_CORE_DOCK_PLACES, readHerdrCoreSettings, resetHerdrAppFocusProbe, stackPanes } from "../../src/runs/shared/herdr-core-dock.ts";
+import { dockCommand, dockHerdrCoreTerminal, HERDR_CORE_DOCK_PLACES, readHerdrCoreSettings, resetHerdrAppFocusProbe, stackPanes, type DockOutcome } from "../../src/runs/shared/herdr-core-dock.ts";
 import { HerdrCorePlacedRunOwner, type HerdrCoreConnection } from "../../src/runs/shared/herdr-core-host.ts";
 import type { PlacementCommandResult } from "../../src/runs/shared/placement-host.ts";
+import { ASYNC_DIR } from "../../src/shared/types.ts";
 import { getAgentDir, getProjectConfigDir } from "../../src/shared/utils.ts";
 import type { HerdrCoreLocalMachineReference } from "../../src/shared/types.ts";
 
@@ -229,6 +230,24 @@ describe("Herdr Core placed-run owner docking", { skip: process.platform === "wi
 			} finally { await owner.cleanup(true); }
 		}
 	});
+
+	it("tells the owner's event log how each dock went, success or not", async () => {
+		const eventsPath = path.join(ASYNC_DIR, "run", "events.jsonl");
+		fs.mkdirSync(path.dirname(eventsPath), { recursive: true });
+		try {
+			fs.writeFileSync(eventsPath, "");
+			const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+			const okOwner = ownerWith(calls, { dock: "right" }, async (_bin, args) => ({ status: 0, stdout: args[0] === "do" ? JSON.stringify({ pending: true }) : "{}", stderr: "" }));
+			await okOwner.launch({ kind: "pi", name: "pi-run", args: [] }, () => okOwner.subscribe(() => {}, () => {}));
+			await okOwner.cleanup(true);
+			const badOwner = ownerWith([], { dock: "right" }, async () => ({ status: 0, stdout: JSON.stringify({ error: "no running terminal" }), stderr: "" }));
+			await badOwner.launch({ kind: "pi", name: "pi-run", args: [] }, () => badOwner.subscribe(() => {}, () => {}));
+			await badOwner.cleanup(true);
+			const dockEvents = fs.readFileSync(eventsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.type === "subagent.dock");
+			assert.deepEqual(dockEvents.map((e) => [e.ok, e.place, e.terminal]), [[true, "right", "t2"], [false, "right", "t2"]]);
+			assert.match(dockEvents[1].error, /no running terminal/);
+		} finally { fs.rmSync(path.join(ASYNC_DIR, "run"), { recursive: true, force: true }); }
+	});
 });
 
 
@@ -241,8 +260,9 @@ const dockedTerminals: string[] = [];
  * (herdr-app#1444); `adopting` refuses a terminal's first explicit keep as long as its adoption is under way; `stuck`
  * is an app that cannot move a pane the terminal already has.
  */
-function fakeApp(options: { focusedPane?: string; notReady?: Set<string>; refuseSize?: boolean; extraPanes?: boolean; modern?: boolean; adopting?: Set<string>; stuck?: Set<string> } = {}) {
+function fakeApp(options: { focusedPane?: string; notReady?: Set<string>; refuseSize?: boolean; extraPanes?: boolean; modern?: boolean; adopting?: Set<string>; stuck?: Set<string>; anchorAppearsAfter?: number; changing?: Set<string>; refuse?: (payload: { terminal?: string; pane?: string }) => string | undefined } = {}) {
 	const calls: string[] = [];
+	let listings = 0;
 	const ready = new Set(options.notReady ?? []);
 	const gone = new Set<string>();
 	const run = async (bin: string, args: string[]): Promise<PlacementCommandResult> => {
@@ -251,7 +271,7 @@ function fakeApp(options: { focusedPane?: string; notReady?: Set<string>; refuse
 		const ok = (body: Record<string, unknown>) => ({ status: 0, stdout: JSON.stringify(body), stderr: "" });
 		if (bin !== "herdr-app") return { status: null, stdout: "", stderr: "", error: Object.assign(new Error(`unexpected ${bin}`), { code: "ENOENT" }) };
 		if (args[0] === "status") return ok({ focused_pane: options.focusedPane ?? "p-user", tab: "tb1" });
-		if (args[0] === "ls") return ok({ spaces: [{ tabs: [{ terminals: [{ terminal: "t14", pane: "pane-of-t14", sub_agents: [...dockedTerminals] }, ...dockedTerminals.map((terminal) => ({ terminal, pane: `pane-of-${terminal}` })), ...(options.extraPanes ? [{ terminal: "t99", pane: "pane-of-t99" }] : [])] }] }] });
+		if (args[0] === "ls") { listings++; const anchorKnown = listings > (options.anchorAppearsAfter ?? 0); return ok({ spaces: [{ tabs: [{ terminals: [...(anchorKnown ? [{ terminal: "t14", pane: "pane-of-t14", sub_agents: [...dockedTerminals] }] : []), ...dockedTerminals.map((terminal) => ({ terminal, pane: `pane-of-${terminal}` })), ...(options.extraPanes ? [{ terminal: "t99", pane: "pane-of-t99" }] : [])] }] }] }); }
 		if (args[0] !== "do") throw new Error(`unexpected herdr-app ${call}`);
 		const payload = JSON.parse(args[2]!) as { terminal?: string; pane?: string; place?: string };
 		if (args[1] === "pane.focus") {
@@ -263,6 +283,8 @@ function fakeApp(options: { focusedPane?: string; notReady?: Set<string>; refuse
 		if (args[1] === "terminal.keep" && "pane" in payload && !options.modern) return { status: 0, stdout: JSON.stringify({ error: "terminal.keep: unknown argument(s): pane; valid arguments: terminal, place, focus" }), stderr: "" };
 		if (args[1] === "terminal.keep" && options.adopting?.has(payload.terminal!)) { options.adopting.delete(payload.terminal!); return { status: 0, stdout: JSON.stringify({ error: "terminal.keep with pane requires a terminal without herdr.space or herdr.tab labels" }), stderr: "" }; }
 		if (args[1] === "terminal.keep" && options.stuck?.has(payload.terminal!)) return { status: 0, stdout: JSON.stringify({ error: "terminal.keep pane cannot target a terminal that already has a pane" }), stderr: "" };
+		if (args[1] === "terminal.keep" && options.changing?.has(payload.terminal!)) { options.changing.delete(payload.terminal!); return { status: 0, stdout: JSON.stringify({ error: "This terminal already has a pane change in progress." }), stderr: "" }; }
+		if (args[1] === "terminal.keep" && "pane" in payload && options.refuse) { const error = options.refuse(payload); if (error) return { status: 0, stdout: JSON.stringify({ error }), stderr: "" }; }
 		if (args[1] === "terminal.keep") { if (!dockedTerminals.includes(payload.terminal!)) dockedTerminals.push(payload.terminal!); return ok({ pending: true, terminal: payload.terminal, pane: `pane-of-${payload.terminal}` }); }
 		if (args[1] === "pane.size_managed") return options.refuseSize ? { status: 0, stdout: JSON.stringify({ error: "tab does not contain exactly the expected agent panes" }), stderr: "" } : ok({ changed: true });
 		throw new Error(`unexpected command ${call}`);
@@ -397,6 +419,30 @@ describe("Herdr Core stack dock", () => {
 		const app = fakeApp({ modern: true, stuck: new Set(["t34"]) });
 		assert.deepEqual(await dockHerdrCoreTerminal("t34", "stack", app.deps), { ok: true });
 		assert.deepEqual(app.calls, ["ls", 'do terminal.keep {"terminal":"t34","place":"down","pane":"pane-of-t33","focus":false}', 'do terminal.keep {"terminal":"t34","place":"down","pane":"pane-of-t33"}']);
+	});
+
+	it("waits for the app's listing to show the orchestrator's pane before asking for anything", async () => {
+		dockedTerminals.length = 0;
+		const outcomes: DockOutcome[] = [];
+		const app = fakeApp({ modern: true, anchorAppearsAfter: 2 });
+		assert.deepEqual(await dockHerdrCoreTerminal("t36", "stack", { ...app.deps, onOutcome: (o) => outcomes.push(o) }), { ok: true });
+		assert.deepEqual(app.calls.slice(0, 4), ["ls", "ls", "ls", 'do terminal.keep {"terminal":"t36","place":"right","pane":"pane-of-t14","focus":false}'], "two listings without the anchor, then one with it, then the request");
+		assert.deepEqual(outcomes, [{ ok: true, path: "explicit" }]);
+	});
+
+	it("retries while the app is still changing the pane it adopted, then asks once more", async () => {
+		const app = fakeApp({ modern: true, changing: new Set(["t37"]) });
+		assert.deepEqual(await dockHerdrCoreTerminal("t37", "stack", app.deps), { ok: true });
+		assert.equal(app.calls.filter((c) => c.startsWith('do terminal.keep {"terminal":"t37"')).length, 2);
+		assert.ok(app.calls.at(-1)?.startsWith("do pane.size_managed"));
+	});
+
+	it("reports a refusal it cannot retry, with no focus sequence, on an app that takes explicit targets", async () => {
+		const outcomes: DockOutcome[] = [];
+		const app = fakeApp({ modern: true, refuse: (payload) => ("pane" in payload ? "terminal.keep pane cannot move a pane to another tab" : undefined) });
+		assert.deepEqual(await dockHerdrCoreTerminal("t38", "stack", { ...app.deps, onOutcome: (o) => outcomes.push(o) }), { ok: false, error: "terminal.keep pane cannot move a pane to another tab" });
+		assert.deepEqual(app.calls, ["ls", 'do terminal.keep {"terminal":"t38","place":"down","pane":"pane-of-t37","focus":false}', 'do terminal.keep {"terminal":"t38","place":"down","pane":"pane-of-t37"}'], "no status, no pane.focus");
+		assert.deepEqual(outcomes, [{ ok: false, path: "explicit", error: "terminal.keep pane cannot move a pane to another tab" }]);
 	});
 
 	it("refuses without an orchestrator terminal to anchor to", async () => {
