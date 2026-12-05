@@ -115,8 +115,19 @@ const UNKNOWN_FOCUS_ARGUMENT = /unknown argument\(s\):[^"]*\bfocus\b/i;
 
 /** True once the app has taken a `focus: false` keep: the focus never moved, so there is nothing to hand back. */
 export function herdrAppKeepsFocus(): boolean { return keepFocusSupport === "yes"; }
-/** Tests only: forget the probe result, so one scripted app does not speak for the next. */
-export function resetHerdrAppFocusProbe(): void { keepFocusSupport = "unknown"; }
+/** Tests only: forget the probe results, so one scripted app does not speak for the next. */
+export function resetHerdrAppFocusProbe(): void { keepFocusSupport = "unknown"; explicitPaneSupport = "unknown"; }
+
+/**
+ * Whether `herdr-app do terminal.keep` takes an explicit `pane` target (herdr-app#1444). A stack then asks the app
+ * for "right of the orchestrator" or "down of the newest sibling" directly: the app moves a pane it already gave the
+ * terminal on its labels, and no focus is touched. Probed once per process; "unknown argument(s): pane" means no, and
+ * the focus sequence below places the child instead.
+ */
+let explicitPaneSupport: "unknown" | "yes" | "no" = "unknown";
+const UNKNOWN_PANE_ARGUMENT = /unknown argument\(s\):[^"]*\bpane\b/i;
+/** The app's refusals while it is still catching up with a new terminal: its view lags, or its adoption of the labelled terminal is under way. */
+const VIEW_LAGGING = /no running terminal|without herdr\.space or herdr\.tab labels/iu;
 
 async function appDo(run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, command: string, payload: Record<string, unknown>): Promise<ReturnType<typeof appReply>> {
 	const bin = env.HERDR_APP_BIN?.trim() || "herdr-app";
@@ -156,10 +167,27 @@ const stackTails = new Map<string, string>();
 let dockQueue: Promise<void> = Promise.resolve();
 
 /**
- * `stack`: the first child goes right of the orchestrator's pane, each later one below the previous
- * docked sibling. The sequence focuses panes, so it saves the focused pane first and restores it after.
+ * `stack`: the first child goes right of the orchestrator's pane, each later one below the newest docked sibling, as the
+ * app's listing shows it. With explicit pane targets the app does that in one keep, moving a pane it already gave the
+ * terminal on its labels; otherwise a sequence of focuses places it and the user's focus is restored afterwards.
  */
 async function dockStack(terminalId: string, anchor: { terminal: string }, run: NonNullable<DockDeps["run"]>, env: NodeJS.ProcessEnv, sleep: NonNullable<DockDeps["sleep"]>, retry: { attempts: number; intervalMs: number }, mainPercent: number): Promise<{ ok: true } | { ok: false; error: string }> {
+	const listing = appReply(await run("herdr-app", ["ls"], { env, timeout: 10_000 }));
+	const panes = listing.ok ? anchorPanes(listing.body, anchor.terminal) : undefined;
+	if (panes && explicitPaneSupport !== "no") {
+		const newest = panes.agents.at(-1);
+		const placed = await appDoEventually(run, env, sleep, "terminal.keep", { terminal: terminalId, place: newest ? "down" : "right", pane: newest ?? panes.main }, retry, (error) => VIEW_LAGGING.test(error));
+		if (placed.ok) {
+			explicitPaneSupport = "yes";
+			await balanceStack(anchor, { run, env, sleep, mainPercent });
+			return { ok: true };
+		}
+		// An app that cannot move an adopted pane (before herdr-app#1444's move) already shows the child beside its
+		// orchestrator: the dock is done, only the even column is not its shape to fix.
+		if (/already has a pane/iu.test(placed.error)) return { ok: true };
+		if (!UNKNOWN_PANE_ARGUMENT.test(placed.error)) return placed;
+		explicitPaneSupport = "no";
+	}
 	const status = appReply(await run("herdr-app", ["status"], { env, timeout: 10_000 }));
 	const focused = status.ok ? (status.body as AppStatus).focused_pane : undefined;
 	const anchorPane = await appDoEventually(run, env, sleep, "pane.focus", { terminal: anchor.terminal }, retry);
@@ -201,8 +229,8 @@ async function dockStack(terminalId: string, anchor: { terminal: string }, run: 
 /** What `herdr-app ls` shows of one terminal: its pane, and the sub-agents the app lists under it. */
 interface ListedTerminal { terminal?: unknown; pane?: unknown; sub_agents?: unknown }
 
-/** The orchestrator's pane and its docked children's panes, as the app lists them; nothing when the anchor has no pane or no child. */
-export function stackPanes(listing: unknown, anchorTerminal: string): { main: string; agents: string[] } | undefined {
+/** The orchestrator's pane and its docked children's panes, as the app lists them, oldest first; nothing when the anchor has no pane. */
+function anchorPanes(listing: unknown, anchorTerminal: string): { main: string; agents: string[] } | undefined {
 	if (!listing || typeof listing !== "object") return undefined;
 	const spaces = (listing as { spaces?: unknown }).spaces;
 	if (!Array.isArray(spaces)) return undefined;
@@ -217,10 +245,16 @@ export function stackPanes(listing: unknown, anchorTerminal: string): { main: st
 			if (!main || typeof main.pane !== "string" || !Array.isArray(main.sub_agents)) continue;
 			const byTerminal = new Map(listed.map((term) => [term.terminal, term]));
 			const agents = main.sub_agents.flatMap((id) => { const pane = byTerminal.get(id)?.pane; return typeof pane === "string" ? [pane] : []; });
-			return agents.length ? { main: main.pane, agents } : undefined;
+			return { main: main.pane, agents };
 		}
 	}
 	return undefined;
+}
+
+/** The orchestrator's pane and its docked children's panes, as the app lists them; nothing when the anchor has no pane or no child. */
+export function stackPanes(listing: unknown, anchorTerminal: string): { main: string; agents: string[] } | undefined {
+	const panes = anchorPanes(listing, anchorTerminal);
+	return panes?.agents.length ? panes : undefined;
 }
 
 /**

@@ -231,11 +231,17 @@ describe("Herdr Core placed-run owner docking", { skip: process.platform === "wi
 	});
 });
 
-/** A scripted Herdr app: records every call; `status` reports the focused pane; pane.focus of a terminal that is not yet "ready" is refused once. */
+
 /** Every terminal a fake app has given a pane so far, in order: the app's `ls` lists them as the anchor's sub-agents. */
 const dockedTerminals: string[] = [];
 
-function fakeApp(options: { focusedPane?: string; notReady?: Set<string>; refuseSize?: boolean; extraPanes?: boolean } = {}) {
+/**
+ * A scripted Herdr app: records every call; `status` reports the focused pane; pane.focus of a terminal that is not yet "ready" is refused once.
+ * Stock by default: `terminal.keep` knows neither `focus` nor `pane`. `modern` takes both and moves an adopted pane
+ * (herdr-app#1444); `adopting` refuses a terminal's first explicit keep as long as its adoption is under way; `stuck`
+ * is an app that cannot move a pane the terminal already has.
+ */
+function fakeApp(options: { focusedPane?: string; notReady?: Set<string>; refuseSize?: boolean; extraPanes?: boolean; modern?: boolean; adopting?: Set<string>; stuck?: Set<string> } = {}) {
 	const calls: string[] = [];
 	const ready = new Set(options.notReady ?? []);
 	const gone = new Set<string>();
@@ -253,7 +259,10 @@ function fakeApp(options: { focusedPane?: string; notReady?: Set<string>; refuse
 			if (payload.terminal && (ready.has(target) || gone.has(target))) { ready.delete(target); return { status: 0, stdout: JSON.stringify({ error: "no such pane" }), stderr: "" }; }
 			return ok({ ok: true, pane: `pane-of-${target}` });
 		}
-		if (args[1] === "terminal.keep" && "focus" in payload) return { status: 0, stdout: JSON.stringify({ error: "terminal.keep: unknown argument(s): focus; valid arguments: terminal, place" }), stderr: "" };
+		if (args[1] === "terminal.keep" && "focus" in payload && !options.modern) return { status: 0, stdout: JSON.stringify({ error: "terminal.keep: unknown argument(s): focus; valid arguments: terminal, place" }), stderr: "" };
+		if (args[1] === "terminal.keep" && "pane" in payload && !options.modern) return { status: 0, stdout: JSON.stringify({ error: "terminal.keep: unknown argument(s): pane; valid arguments: terminal, place, focus" }), stderr: "" };
+		if (args[1] === "terminal.keep" && options.adopting?.has(payload.terminal!)) { options.adopting.delete(payload.terminal!); return { status: 0, stdout: JSON.stringify({ error: "terminal.keep with pane requires a terminal without herdr.space or herdr.tab labels" }), stderr: "" }; }
+		if (args[1] === "terminal.keep" && options.stuck?.has(payload.terminal!)) return { status: 0, stdout: JSON.stringify({ error: "terminal.keep pane cannot target a terminal that already has a pane" }), stderr: "" };
 		if (args[1] === "terminal.keep") { if (!dockedTerminals.includes(payload.terminal!)) dockedTerminals.push(payload.terminal!); return ok({ pending: true, terminal: payload.terminal, pane: `pane-of-${payload.terminal}` }); }
 		if (args[1] === "pane.size_managed") return options.refuseSize ? { status: 0, stdout: JSON.stringify({ error: "tab does not contain exactly the expected agent panes" }), stderr: "" } : ok({ changed: true });
 		throw new Error(`unexpected command ${call}`);
@@ -266,9 +275,12 @@ describe("Herdr Core stack dock", () => {
 		const app = fakeApp({ focusedPane: "p-user" });
 		assert.deepEqual(await dockHerdrCoreTerminal("t20", "stack", app.deps), { ok: true });
 		assert.deepEqual(app.calls, [
+			// A stock app: the direct request is refused (focus, then pane), so the focus sequence places the child.
+			"ls",
+			"do terminal.keep {\"terminal\":\"t20\",\"place\":\"right\",\"pane\":\"pane-of-t14\",\"focus\":false}",
+			"do terminal.keep {\"terminal\":\"t20\",\"place\":\"right\",\"pane\":\"pane-of-t14\"}",
 			"status",
 			"do pane.focus {\"terminal\":\"t14\"}",
-			"do terminal.keep {\"terminal\":\"t20\",\"place\":\"right\",\"focus\":false}",
 			"do terminal.keep {\"terminal\":\"t20\",\"place\":\"right\"}",
 			"do pane.focus {\"terminal\":\"t20\"}",
 			"do pane.focus {\"pane\":\"p-user\"}",
@@ -282,10 +294,12 @@ describe("Herdr Core stack dock", () => {
 		const app = fakeApp({ focusedPane: "p-user" });
 		assert.deepEqual(await dockHerdrCoreTerminal("t21", "stack", app.deps), { ok: true });
 		assert.deepEqual(app.calls, [
+			"ls",
+			"do terminal.keep {\"terminal\":\"t21\",\"place\":\"down\",\"pane\":\"pane-of-t20\",\"focus\":false}",
+			"do terminal.keep {\"terminal\":\"t21\",\"place\":\"down\",\"pane\":\"pane-of-t20\"}",
 			"status",
 			"do pane.focus {\"terminal\":\"t14\"}",
 			"do pane.focus {\"terminal\":\"t20\"}",
-			"do terminal.keep {\"terminal\":\"t21\",\"place\":\"down\",\"focus\":false}",
 			"do terminal.keep {\"terminal\":\"t21\",\"place\":\"down\"}",
 			"do pane.focus {\"terminal\":\"t21\"}",
 			"do pane.focus {\"pane\":\"p-user\"}",
@@ -343,6 +357,46 @@ describe("Herdr Core stack dock", () => {
 		assert.equal(restores.length, 2);
 		assert.ok(restores[0]! < statuses[1]!, "the second sequence starts only after the first restored focus");
 		assert.ok(app.calls.includes("do terminal.keep {\"terminal\":\"t25\",\"place\":\"down\"}"), "the second child stacks below the first");
+	});
+
+	it("asks the app for the column directly when it takes explicit pane targets: the first child right of the orchestrator, no focus touched", async () => {
+		dockedTerminals.length = 0;
+		const app = fakeApp({ focusedPane: "p-user", modern: true });
+		assert.deepEqual(await dockHerdrCoreTerminal("t30", "stack", app.deps), { ok: true });
+		assert.deepEqual(app.calls, [
+			"ls",
+			'do terminal.keep {"terminal":"t30","place":"right","pane":"pane-of-t14","focus":false}',
+			"ls",
+			'do pane.size_managed {"main":"pane-of-t14","agents":["pane-of-t30"],"direction":"right","main_percent":50}',
+		]);
+		assert.ok(!app.calls.some((c) => c.startsWith("do pane.focus") || c === "status"), "no focus sequence");
+	});
+
+	it("puts the next child below the newest sibling as the app lists it, so a fresh process stacks too", async () => {
+		const app = fakeApp({ focusedPane: "p-user", modern: true });
+		assert.deepEqual(await dockHerdrCoreTerminal("t31", "stack", app.deps), { ok: true });
+		assert.deepEqual(app.calls, [
+			"ls",
+			'do terminal.keep {"terminal":"t31","place":"down","pane":"pane-of-t30","focus":false}',
+			"ls",
+			'do pane.size_managed {"main":"pane-of-t14","agents":["pane-of-t30","pane-of-t31"],"direction":"right","main_percent":50}',
+		]);
+		const again = fakeApp({ focusedPane: "p-user", modern: true });
+		assert.deepEqual(await dockHerdrCoreTerminal("t32", "stack", again.deps), { ok: true });
+		assert.ok(again.calls.includes('do terminal.keep {"terminal":"t32","place":"down","pane":"pane-of-t31","focus":false}'), "anchored to the listing, not to memory of the last dock");
+	});
+
+	it("retries an explicit keep while the app is still adopting the labelled terminal", async () => {
+		const app = fakeApp({ modern: true, adopting: new Set(["t33"]) });
+		assert.deepEqual(await dockHerdrCoreTerminal("t33", "stack", app.deps), { ok: true });
+		assert.equal(app.calls.filter((c) => c.startsWith('do terminal.keep {"terminal":"t33"')).length, 2, "refused once while adopting, then taken");
+		assert.equal(app.calls.at(-1)?.startsWith("do pane.size_managed"), true);
+	});
+
+	it("reports the dock done, without a focus sequence, on an app that cannot move the pane it already adopted", async () => {
+		const app = fakeApp({ modern: true, stuck: new Set(["t34"]) });
+		assert.deepEqual(await dockHerdrCoreTerminal("t34", "stack", app.deps), { ok: true });
+		assert.deepEqual(app.calls, ["ls", 'do terminal.keep {"terminal":"t34","place":"down","pane":"pane-of-t33","focus":false}', 'do terminal.keep {"terminal":"t34","place":"down","pane":"pane-of-t33"}']);
 	});
 
 	it("refuses without an orchestrator terminal to anchor to", async () => {
